@@ -836,19 +836,24 @@ def _heat_results(dst: Path, info: dict, response_points_mm, steady: bool) -> di
     import dynamics as dy
     import thermal as th
     from pyNastran.op2.op2 import OP2
+    op2_path = dst.with_suffix(".OP2")
     m = OP2(debug=None, mode="autodesk")
     m.stop_on_unclosed_file = False
-    m.read_op2(str(dst.with_suffix(".OP2")), build_dataframe=False)
+    m.read_op2(str(op2_path), build_dataframe=False)
     _, cards = dy.split_deck(dst)
     mesh = th.Mesh(cards)
     u = th._units(mesh.units)
     L = u["length_mm"]
     amb = set(info["ambient_grids"].values())
-    tobj = next(iter(m.temperatures.values()))
+    # 非定常は時刻ごとに別の表（別キー）になるので、時刻順に積み直す
+    objs = list(m.temperatures.values())
+    tobj = objs[0]
     nids = tobj.node_gridtype[:, 0]
     keep = np.array([n not in amb for n in nids])
-    times = np.asarray(getattr(tobj, "_times", [0.0]), float)
-    Tall = tobj.data[:, :, 0]
+    times = np.concatenate([np.asarray(getattr(o, "_times", [0.0]), float) for o in objs])
+    Tall = np.concatenate([o.data[:, :, 0] for o in objs], axis=0)
+    order = np.argsort(times, kind="stable")
+    times, Tall = times[order], Tall[order]
     out: dict[str, Any] = {}
 
     def loc(n):
@@ -887,6 +892,10 @@ def _heat_results(dst: Path, info: dict, response_points_mm, steady: bool) -> di
     total = 0.0
     for r in info["regions"]:
         faces = r.pop("_faces", [])
+        for k in [k for k, v in r.items() if v is None]:
+            del r[k]
+        if not steady:
+            continue
         if r["type"] in ("heat_flux", "heat_load", "heat_generation"):
             q = float(r["total_w"])
         elif r["type"] == "convection":
@@ -942,6 +951,45 @@ heat_steady.__doc__ = """定常熱伝導解析（放射が無ければ線形、�
     - 返り値: 境界条件ごとの選んだ面の面積・熱量、最高・最低温度（節点と位置）、最大熱流束、熱収支、指定点の温度
     """
 mcp.tool()(heat_steady)
+
+
+async def heat_transient(deck_path: str, conductivity_w_mk: float, specific_heat_j_kgk: float,
+                         boundary_conditions: list[dict], end_time_s: float, dt_s: float,
+                         initial_c: float = 20.0, output_every: int = 1,
+                         response_points_mm: list[list[float]] | None = None,
+                         feature_angle_deg: float = 45.0) -> dict:
+    if specific_heat_j_kgk <= 0:
+        raise ValueError("specific_heat_j_kgk（比熱 J/(kg·K)）が必要")
+    tr = {"end_time_s": end_time_s, "dt_s": dt_s, "initial_c": initial_c, "output_every": output_every}
+    dst, info = _heat_setup(deck_path, "heat_tr", conductivity_w_mk, boundary_conditions, specific_heat_j_kgk,
+                            tr, feature_angle_deg)
+    rep = await run_deck(str(dst), wait_seconds=7200)
+    out: dict[str, Any] = {"deck": str(dst), "solution": info["solution"], "terminated": rep.get("terminated"),
+                           "fatal_messages": rep.get("fatal_messages")}
+    if rep.get("terminated") != "NORMALLY":
+        out["regions"] = [{k: v for k, v in r.items() if not k.startswith("_")} for r in info["regions"]]
+        return out
+    log = dst.with_suffix(".LOG").read_text(errors="replace")
+    if "E5074" in log or "E5078" in log:
+        out["warning"] = "非線形の反復が収束していない時刻がある（E5074/E5078）。dt_s を小さくして確かめる"
+    res = await asyncio.to_thread(_heat_results, dst, info, response_points_mm, False)
+    out["regions"] = info["regions"]
+    out.update(res)
+    return out
+
+
+heat_transient.__doc__ = """非定常熱伝導解析（NONLINEAR TRANSIENT HEAT TRANSFER、SOL 159）。温度は ℃、時間は s。
+    deck_path は静解析デッキ（inventor_prepare_model の deck など。拘束は無視する）。""" + HEAT_BC_DOC + """
+    - specific_heat_j_kgk: 比熱 J/(kg·K)
+    - end_time_s / dt_s: 解析時間と時間刻み（固定刻み）。output_every ステップごとに出力
+    - initial_c: 初期温度（全節点）
+    - 時間変化
+      - 荷重（heat_flux / heat_load / heat_generation）に "time_profile": [[s, 倍率], ...]（例: ヒータの ON/OFF）
+      - 温度固定の value_c、対流・放射の ambient_c の代わりに "profile_c": [[s, ℃], ...]（例: シュラウド温度）
+      - 表の点の間は線形補間
+    - 返り値: 最終時刻の最高・最低温度、全時刻での最高温度とその時刻、指定点の温度履歴 [[s, ℃], ...]
+    """
+mcp.tool()(heat_transient)
 
 
 if __name__ == "__main__":

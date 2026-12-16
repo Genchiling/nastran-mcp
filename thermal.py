@@ -174,6 +174,8 @@ def write_heat(src, dst, conductivity: float, bcs: list[dict], specific_heat: fl
                transient: dict | None = None, feature_angle: float = 45.0) -> dict:
     """熱伝導解析のデッキを書く。transient=None なら定常。
     transient: {"end_time_s", "dt_s", "initial_c", "output_every"}
+    非定常では、荷重（heat_flux / heat_load / heat_generation）に "time_profile": [[s, 倍率], ...]、
+    温度（temperature の value_c、convection / radiation の ambient_c）に "profile_c": [[s, ℃], ...] を付けられる
     戻り値: {"deck", "solution", "regions": [{bc, faces, area_mm2, ...}], "ambient_grids": {...}}"""
     head, cards = dy.split_deck(src)
     mesh = Mesh(cards)
@@ -187,16 +189,56 @@ def write_heat(src, dst, conductivity: float, bcs: list[dict], specific_heat: fl
     nonlinear = transient is not None
     radm_id = IDS["radm"]
     conv_id = IDS["pconv"]
-    ambient: dict[float, int] = {}
+    ambient: dict[str, int] = {}
+    tloads: list[int] = []      # 非定常の TLOAD1 の ID
+    n_dyn = 0
 
-    def amb_grid(t: float) -> int:
+    def table(points) -> int:
+        """時間の表（TABLED1）を作って ID を返す。"""
+        nonlocal n_dyn
+        tid = 9700 + n_dyn
+        pts = sorted((float(t), float(v)) for t, v in points)
+        if len(pts) == 1:
+            pts = [pts[0], (pts[0][0] + 1e9, pts[0][1])]
+        extra.append(dy._table(tid, "TABLED1", pts))
+        return tid
+
+    def tload(excite: int, points) -> None:
+        nonlocal n_dyn
+        tl = 9600 + n_dyn
+        extra.append(dy._card(["TLOAD1", tl, excite, None, 0, table(points)]))
+        tloads.append(tl)
+        n_dyn += 1
+
+    def fixed(nodes: list[int], b: dict, key: str, lead: float = 0.0) -> None:
+        """温度を決める節点。profile_c があれば時間変化（TEMPBC TRAN）、無ければ一定（STAT）。"""
+        if b.get("profile_c"):
+            if transient is None:
+                raise ValueError("profile_c は非定常（heat_transient）だけで使える")
+            sid = 9800 + n_dyn
+            extra.extend(dy._card(["TEMPBC", sid, "TRAN", 1.0, g]) for g in nodes)
+            # lead: 表を前にずらす時間（対流の周囲温度は 1 ステップ遅れて効くので dt）
+            tload(sid, [(float(t) - lead, v) for t, v in b["profile_c"]])
+        else:
+            tempbc[float(b[key])] += nodes
+
+    def amb_grid(b: dict, lead: float = 0.0) -> int:
         nonlocal gid
-        if t not in ambient:
-            ambient[t] = gid
+        k = str(b["ambient_c"]) if not b.get("profile_c") else f"profile{gid}"
+        if k not in ambient:
+            ambient[k] = gid
             extra.append(dy._card(["GRID", gid, None, 0.0, 0.0, 0.0]))
-            tempbc[t].append(gid)
+            fixed([gid], b, "ambient_c", lead)
             gid += 1
-        return ambient[t]
+        return ambient[k]
+
+    def load_sid(b: dict) -> int:
+        """荷重の set ID。定常は全部 1 つ、非定常は条件ごとに分けて TLOAD1 を付ける。"""
+        if transient is None:
+            return IDS["load"]
+        sid = 9500 + n_dyn
+        tload(sid, b.get("time_profile") or [(0.0, 1.0), (1e9, 1.0)])
+        return sid
 
     faces_all = mesh.boundary_faces() if any(b.get("faces") for b in bcs) else []
     for b in bcs:
@@ -210,14 +252,15 @@ def write_heat(src, dst, conductivity: float, bcs: list[dict], specific_heat: fl
                "_faces": [(faces_all[i]["nodes"], faces_all[i]["a"]) for i in sel]}   # 熱収支の計算用
         if kind == "temperature":
             nodes = sorted({g for i in sel for g in faces_all[i]["nodes"]})
-            tempbc[float(b["value_c"])] += nodes
-            reg["n_nodes"] = len(nodes)
+            fixed(nodes, b, "value_c")
+            reg.update({"n_nodes": len(nodes), "value_c": b.get("value_c"), "profile_c": b.get("profile_c")})
         elif kind == "heat_generation":
             vol = mesh.volume_mm3()
             q = (b["w"] / (vol * 1e-9)) if "w" in b else b["w_m3"]
             ids = [e[0] for e in mesh.elems]
-            extra.append(dy._card(["QVOL", IDS["load"], q * u["qvol"], *ids]))
-            reg.update({"volume_mm3": round(vol, 3), "w_m3": q, "total_w": q * vol * 1e-9})
+            extra.append(dy._card(["QVOL", load_sid(b), q * u["qvol"], *ids]))
+            reg.update({"volume_mm3": round(vol, 3), "w_m3": q, "total_w": q * vol * 1e-9,
+                        "time_profile": b.get("time_profile")})
             loads = True
         else:
             if not sel:
@@ -239,27 +282,28 @@ def write_heat(src, dst, conductivity: float, bcs: list[dict], specific_heat: fl
             reg["chbdy"] = [first, eid - 1]
             if kind in ("heat_flux", "heat_load"):
                 q = b["w_m2"] if kind == "heat_flux" else b["w"] / (area * 1e-6)
-                extra += [dy._card(["QBDY1", IDS["load"], q * u["flux"], h]) for h in hb]
-                reg.update({"w_m2": q, "total_w": q * area * 1e-6})
+                sid = load_sid(b)
+                extra += [dy._card(["QBDY1", sid, q * u["flux"], h]) for h in hb]
+                reg.update({"w_m2": q, "total_w": q * area * 1e-6, "time_profile": b.get("time_profile")})
                 loads = True
             elif kind == "convection":
-                ta = amb_grid(float(b["ambient_c"]))
+                ta = amb_grid(b, float(transient["dt_s"]) if transient else 0.0)
                 extra.append(dy._card(["MAT4", IDS["hmat"] + conv_id - IDS["pconv"], 1.0, None, None,
                                        float(b["h_w_m2k"]) * u["flux"]]))
                 extra.append(dy._card(["PCONV", conv_id, IDS["hmat"] + conv_id - IDS["pconv"]]))
                 extra += [dy._card(["CONV", h, conv_id, None, None, ta]) for h in hb]
                 conv_id += 1
-                reg.update({"h_w_m2k": b["h_w_m2k"], "ambient_c": b["ambient_c"]})
+                reg.update({"h_w_m2k": b["h_w_m2k"], "ambient_c": b.get("ambient_c"), "profile_c": b.get("profile_c")})
             elif kind == "radiation":
-                ta = amb_grid(float(b["ambient_c"]))
+                ta = amb_grid(b)
                 extra += [dy._card(["RADBC", ta, float(b.get("view_factor", 1.0)), None, h]) for h in hb]
-                reg.update({"emissivity": b["emissivity"], "ambient_c": b["ambient_c"],
+                reg.update({"emissivity": b["emissivity"], "ambient_c": b.get("ambient_c"), "profile_c": b.get("profile_c"),
                             "view_factor": b.get("view_factor", 1.0)})
             else:
                 raise ValueError(f"未対応の境界条件: {kind}")
         regions.append(reg)
 
-    if not tempbc and transient is None:
+    if not tempbc and not ambient and transient is None:
         raise ValueError("定常解析には温度固定・対流・放射のどれかが要る（温度が決まらない）")
     for t, nodes in tempbc.items():
         nodes = sorted(set(nodes))
@@ -281,15 +325,19 @@ def write_heat(src, dst, conductivity: float, bcs: list[dict], specific_heat: fl
     if transient is not None:
         sol = "NONLINEAR TRANSIENT HEAT TRANSFER"
         dt = float(transient["dt_s"])
-        n = max(1, int(round(float(transient["end_time_s"]) / dt)))
-        case += [f"TSTEPNL = {IDS['tstep']}", f"TEMPERATURE(INITIAL) = {IDS['tinit']}"]
-        extra += [dy._card(["TSTEPNL", IDS["tstep"], n, dt, int(transient.get("output_every", 1))]),
+        n = max(1, int(round(float(transient["end_time_s"]) / dt)) - 1)   # t=0 もステップ 1 に数えるので 1 つ減らす
+        # 初期温度は IC＋TEMPD（TEMPERATURE(INITIAL) は T2266 になる）。
+        # 熱流束（OEF1X）は時刻 2 以降を pyNastran が読めないので出さない
+        case = [c for c in case if not c.startswith(("FLUX", "SPCFORCES"))]
+        case += [f"TSTEPNL = {IDS['tstep']}", f"IC = {IDS['tinit']}"]
+        extra += [dy._card(["TSTEPNL", IDS["tstep"], n, dt, int(transient.get("output_every", 1)), "TSTEP"]),
                   dy._card(["TEMPD", IDS["tinit"], float(transient["initial_c"])])]
-        if loads:
+        if tloads:
             case.append(f"DLOAD = {IDS['dload']}")
-            extra += [dy._card(["TLOAD1", IDS["dload"], IDS["load"], None, 0, IDS["dload"] + 1]),
-                      dy._table(IDS["dload"] + 1, "TABLED1",
-                                transient.get("load_profile") or [(0.0, 1.0), (1e9, 1.0)])]
+            fl: list = ["DLOAD", IDS["dload"], 1.0]
+            for t in tloads:
+                fl += [1.0, t]
+            extra.append(dy._card(fl))
     elif nonlinear:
         sol = "NONLINEAR STEADY STATE HEAT TRANSFER"
         case.append(f"NLPARM = {IDS['nlparm']}")

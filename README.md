@@ -178,6 +178,20 @@ Inventor Nastran 2026 のソルバ（`Nastran.exe`）を MCP から動かすサ�
 - `heat_steady(deck_path, conductivity_w_mk, boundary_conditions, response_points_mm)`
   - 定常熱伝導
   - 放射が無ければ線形（LINEAR STEADY STATE HEAT TRANSFER）、あれば非線形（SOL 153）で解く
+- `heat_transient(deck_path, conductivity_w_mk, specific_heat_j_kgk, boundary_conditions, end_time_s, dt_s, initial_c, output_every, response_points_mm)`
+  - 非定常熱伝導（NONLINEAR TRANSIENT HEAT TRANSFER、SOL 159）
+  - 時間刻みは固定（`dt_s`）、`output_every` ステップごとに出力する
+  - 初期温度は全節点で `initial_c`
+  - 時間変化を付けられる
+    - 荷重（heat_flux / heat_load / heat_generation）に `time_profile`: [[s, 倍率], ...]（ヒータの ON/OFF など）
+    - 温度固定の `value_c`、対流・放射の `ambient_c` の代わりに `profile_c`: [[s, ℃], ...]（シュラウド温度など）
+    - 表の点の間は線形補間
+  - 返すもの
+    - 最終時刻の最高・最低温度
+    - 全時刻での最高温度とその時刻
+    - 指定点の温度履歴 [[s, ℃], ...]
+  - 熱流束は返さない
+    - 時刻 2 以降の熱流束の表を pyNastran が読めないので、出力させていない
 - 入力は SI と ℃
   - デッキの単位（Inventor は cm・g・s）への換算はツールが行う
   - 密度はデッキの MAT1 のものを使う
@@ -210,6 +224,14 @@ Inventor Nastran 2026 のソルバ（`Nastran.exe`）を MCP から動かすサ�
     - リファレンスの表の並びどおりに欄 6 に置くと、放射が効かずに発散する
   - SOL 名は `LINEAR STEADY STATE HEAT TRANSFER`
     - リファレンスにある `STEADY STATE HEAT TRANSFER` は認識されない
+  - 非定常の初期温度は `IC = n`＋TEMPD
+    - `TEMPERATURE(INITIAL)` は T2266（初期温度が無い）になる
+  - TSTEPNL の NDT は t = 0 も 1 ステップに数える
+    - そのため `end_time_s / dt_s − 1` にしている
+  - 対流の周囲温度の時間変化（TEMPBC TRAN）は 1 ステップ遅れて効く
+    - 表を dt だけ前にずらして打ち消している
+  - 非定常の OP2 は時刻ごとに別の表になる
+    - 読み込み時に時刻順に積み直している
 
 ## セットアップ
 
@@ -250,6 +272,9 @@ claude mcp add --scope user inventor-nastran -- C:\Github\nastran_mcp\.venv\Scri
 - MCP クライアントが最小限の環境変数で起動すると、ライセンスエラー S1121 になる
   - `_child_env()` で Windows の標準変数を補っている
 - 同じフォルダで同名のデッキを同時に解けない
+- Autodesk のサインインが切れていると、ソルバは起動直後に黙って止まる
+  - `WAITFORLICENSE=0` を付けてもエラーにならない
+  - CPU 時間が増えないまま終わらなければ、Inventor などでサインインし直す
 - ソルバの場所は環境変数 `NASTRAN_DIR` で変えられる
 
 ## 確認済み（examples）
@@ -295,6 +320,13 @@ claude mcp add --scope user inventor-nastran -- C:\Github\nastran_mcp\.venv\Scri
     - 先端 40.737 ℃（1 次元の理論解 40.737 ℃）
   - 先端面で放射 ε = 0.8・周囲 500 ℃
     - 先端 29.478 ℃（理論 29.478 ℃）
+- 同じブロックで非定常熱伝導（cp = 896 J/(kg·K)、ほぼ一様温度になる条件）
+  - 全面で対流 h = 50 W/(m²·K)・周囲 20 ℃、全体に 2 W の発熱、dt = 5 s
+    - 集中熱容量の解析解（τ = 151 s）との差 0.03 K 以内
+  - 周囲温度を 20→80 ℃ に 150 s で上げ、発熱は 100 s で切る
+    - 常微分方程式の厳密解との差 0.35 K 以内（時間刻みの誤差）
+  - 端面の温度を 20→60 ℃ に 100 s で上げ、先端は宇宙空間へ放射（ε = 0.8）
+    - 600 s 後の先端 59.66 ℃（放射損失を入れた定常値 59.666 ℃）
 
 - `make_plate.py` で片持ち板を作る
   - Al、100×20×1 mm、CQUAD4
