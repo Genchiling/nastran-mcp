@@ -610,5 +610,84 @@ async def sine_vibration(deck_path: str, direction: str, profile_g: list[list[fl
     return out
 
 
+def _loglog_psd(psd, f):
+    """入力 PSD（両対数で折れ線）を周波数 f で評価。範囲外は 0。"""
+    xs = np.log10([p[0] for p in psd])
+    ys = np.log10([p[1] for p in psd])
+    lf = np.log10(np.clip(f, 1e-12, None))
+    v = 10 ** np.interp(lf, xs, ys)
+    return np.where((f >= psd[0][0]) & (f <= psd[-1][0]), v, 0.0)
+
+
+def _psd_grms(psd) -> float:
+    """両対数折れ線の PSD の RMS（区間ごとに解析的に積分）。"""
+    tot = 0.0
+    for (f1, s1), (f2, s2) in zip(psd[:-1], psd[1:]):
+        n = np.log10(s2 / s1) / np.log10(f2 / f1)
+        tot += (s1 * f1 * np.log(f2 / f1) if abs(n + 1) < 1e-9
+                else s1 * f1 / (n + 1) * ((f2 / f1) ** (n + 1) - 1))
+    return float(np.sqrt(tot))
+
+
+@mcp.tool()
+async def random_vibration(deck_path: str, direction: str, psd_g2hz: list[list[float]],
+                           damping_ratio: float = 0.02, response_points_mm: list[list[float]] | None = None,
+                           n_freq: int = 200) -> dict:
+    """ランダム基礎加振。拘束（SPC 1）した節点すべてを基礎として、direction（X/Y/Z）に加振する。
+    - psd_g2hz: [[Hz, g²/Hz], ...]（両対数で折れ線補間。例 [[20,0.01],[80,0.04],[800,0.04],[2000,0.01]]）
+    - 1 g の単位加振でモード周波数応答（SOL 111）を解き、応答 PSD = |H|²×入力 PSD を積分して RMS を出す
+    - 返り値: 入力 Grms、全節点での最大応答 Grms（加振方向成分と合成）、最大変位 RMS（mm）、
+      指定点の Grms・応答 PSD 曲線（g²/Hz）。3σ 値は RMS の 3 倍
+    """
+    import dynamics as dy
+    direction = direction.upper()
+    psd = sorted((float(f), float(v)) for f, v in psd_g2hz)
+    dst = _work_path(deck_path, f"random_{direction}")
+    dy.write_frequency_response(deck_path, dst, direction, [(psd[0][0], 1.0), (psd[-1][0], 1.0)],
+                                damping_ratio, n_freq=n_freq)
+    rep = await run_deck(str(dst), wait_seconds=3600)
+    out: dict[str, Any] = {"deck": str(dst), "terminated": rep.get("terminated"),
+                           "fatal_messages": rep.get("fatal_messages"),
+                           "input": {"direction": direction, "psd_g2hz": psd, "damping_ratio": damping_ratio,
+                                     "grms": round(_psd_grms(psd), 4)}}
+    if rep.get("terminated") != "NORMALLY":
+        return out
+    _, cards = dy.split_deck(dst)
+    model = await asyncio.to_thread(_read_op2, str(dst.with_suffix(".OP2")))
+    G = model.g_accel
+    acc = next(iter(model.accelerations.values()))
+    f = np.asarray(acc._times, float)
+    order = np.argsort(f)
+    f = f[order]
+    S = _loglog_psd(psd, f)
+    nids = acc.node_gridtype[:, 0]
+    H = np.abs(acc.data[order, :, :3]) / G                        # g / g
+    psd_xyz = H ** 2 * S[:, None, None]                           # g²/Hz
+    rms_xyz = np.sqrt(np.trapezoid(psd_xyz, f, axis=0))           # (nnode, 3)
+    comp = "XYZ".index(direction)
+    rms_dir = rms_xyz[:, comp]
+    rms_tot = np.sqrt((rms_xyz ** 2).sum(axis=1))
+    j = int(np.argmax(rms_dir))
+    j2 = int(np.argmax(rms_tot))
+    out["max_response"] = {"grms": round(float(rms_dir[j]), 4), "node": int(nids[j]), "component": direction}
+    out["max_response_total"] = {"grms": round(float(rms_tot[j2]), 4), "node": int(nids[j2])}
+    if getattr(model, "displacements", None):
+        dsp = next(iter(model.displacements.values()))
+        Hd = np.abs(dsp.data[order, :, :3])                        # mm（1 g 加振あたり）
+        drms = np.sqrt(np.trapezoid((Hd ** 2).sum(axis=2) * S[:, None], f, axis=0))
+        k = int(np.argmax(drms))
+        out["max_displacement_rms_mm"] = {"value": round(float(drms[k]), 6), "node": int(nids[k]),
+                                          "note": "絶対変位（基礎の動きを含む）"}
+    pts = []
+    for p, (nid, xyz) in zip(response_points_mm or [], dy.nearest_nodes(cards, response_points_mm or [])):
+        col = int(np.where(nids == nid)[0][0])
+        pts.append({"point_mm": p, "node": nid, "node_mm": xyz, "grms": round(float(rms_dir[col]), 4),
+                    "grms_total": round(float(rms_tot[col]), 4),
+                    "psd_curve_hz_g2hz": _curve(f, psd_xyz[:, col, comp])})
+    if pts:
+        out["response_points"] = pts
+    return out
+
+
 if __name__ == "__main__":
     mcp.run()

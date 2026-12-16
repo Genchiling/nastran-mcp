@@ -93,6 +93,22 @@ Inventor Nastran 2026 のソルバ（`Nastran.exe`）を MCP から動かすサ�
     - 最大変位（mm、絶対変位）
     - 指定点の加振方向の応答曲線
   - 応力の出力は未対応
+- `random_vibration(deck_path, direction, psd_g2hz, damping_ratio, response_points_mm)`
+  - ランダムの基礎加振
+  - 計算の流れ
+    - 1 g の単位加振で周波数応答（SOL 111）を解く
+    - 応答 PSD = |H|² × 入力 PSD を積分して、節点ごとの RMS を出す
+  - `psd_g2hz` は [[Hz, g²/Hz], ...] で、点の間は両対数で補間する
+  - 固有振動数のまわりは周波数点を細かくしている（半値幅 2ζf の中に数点入る）
+  - 返すもの
+    - 入力 Grms
+    - 最大応答 Grms（加振方向成分と 3 方向合成）
+    - 最大変位 RMS（mm）
+    - 指定点の Grms と応答 PSD 曲線
+  - ソルバ自身のランダム応答出力（RANDPS）を使わない理由
+    - OP2 の PSD テーブルを pyNastran で読めない
+    - OP2 が数百 MB になる
+  - ソルバの RMS とは一致を確認済み（下の検証）
 - Inventor の API では動的解析の入力（加振・PSD・減衰）を指定できない
   - そのため Inventor にはメッシュと拘束だけを任せている
 
@@ -196,6 +212,12 @@ claude mcp add --scope user inventor-nastran -- C:\Github\nastran_mcp\.venv\Scri
     - 先端のピークは 818.6 Hz で 39.0 g
     - 理論値はモード寄与 1.566 × Q 25 ≈ 39.2
     - 20 Hz・0.5 g での基礎変位 0.311 mm（理論 0.3105 mm）
+
+  - ランダム Z（20–80 Hz +3 dB/oct、80–800 Hz 0.04 g²/Hz、800–2000 Hz −4.5 dB/oct、7.33 Grms）、ζ = 0.02
+    - 最大応答 54.41 Grms
+      - ソルバ自身のランダム応答出力では 54.34 Grms（差 0.15%）
+      - Miles の式でも約 56 Grms
+    - 最大変位 RMS 0.19635 mm（ソルバの値と一致）
 
 - `make_plate.py` で片持ち板を作る
   - Al、100×20×1 mm、CQUAD4

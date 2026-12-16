@@ -183,10 +183,12 @@ def _tabdmp1(zeta: float) -> str:
                   0.0, float(zeta), 1e5, float(zeta), "ENDT"])
 
 
-def _freq_cards(f_min: float, f_max: float, n_log: int) -> list[str]:
-    """対数等間隔の周波数＋固有振動数まわりの細かい点。"""
+def _freq_cards(f_min: float, f_max: float, n_log: int, damping_ratio: float = 0.02,
+                n_cluster: int = 31) -> list[str]:
+    """対数等間隔の周波数＋固有振動数まわりの細かい点（半値幅 2ζf の中に数点入るように）。"""
+    spread = min(0.1, max(10 * damping_ratio, 0.02))
     return [_card(["FREQ2", SET_IDS["freq"], float(f_min), float(f_max), n_log]),
-            _card(["FREQ4", SET_IDS["freq"], float(f_min), float(f_max), 0.1, 11])]
+            _card(["FREQ4", SET_IDS["freq"], float(f_min), float(f_max), spread, n_cluster])]
 
 
 def write_frequency_response(src: str | Path, dst: str | Path, direction: str,
@@ -201,9 +203,30 @@ def write_frequency_response(src: str | Path, dst: str | Path, direction: str,
             f"FREQUENCY = {SET_IDS['freq']}", f"SDAMPING = {SET_IDS['sdamp']}", f"DLOAD = {SET_IDS['dload']}"]
     case += [f"{o}(PLOT,PHASE) = ALL" for o in outputs]
     extra = [_eigrl(None, f_max_modes or 2.0 * f_hi),
-             *_freq_cards(f_lo, f_hi, n_freq),
+             *_freq_cards(f_lo, f_hi, n_freq, damping_ratio),
              _tabdmp1(damping_ratio),
              *_base_motion(cards, units, direction, 1.0),
              _card(["RLOAD1", SET_IDS["dload"], SET_IDS["spcd"], None, None, SET_IDS["tabled"], None, "ACCE"]),
              _table(SET_IDS["tabled"], "TABLED1", profile_g)]
+    return _write(Path(dst), "111", case, cards, extra)
+
+
+def write_random(src: str | Path, dst: str | Path, direction: str, psd_g2hz: list[tuple[float, float]],
+                 damping_ratio: float = 0.02, n_freq: int = 200,
+                 outputs: tuple[str, ...] = ("ACCELERATION", "DISPLACEMENT")) -> Path:
+    """ランダム基礎加振（SOL 111 ＋ RANDPS）。psd_g2hz: [(Hz, g²/Hz)]（両対数で補間）。
+    単位加振 1 g の周波数応答に入力 PSD を掛けて応答 PSD と RMS を出す。"""
+    head, cards = split_deck(src)
+    units = deck_units(cards)
+    f_lo, f_hi = psd_g2hz[0][0], psd_g2hz[-1][0]
+    case = ["TITLE = RANDOM BASE EXCITATION", f"METHOD = {SET_IDS['method']}", "SPC = 1",
+            f"FREQUENCY = {SET_IDS['freq']}", f"SDAMPING = {SET_IDS['sdamp']}",
+            f"DLOAD = {SET_IDS['dload']}", f"RANDOM = {SET_IDS['random']}"]
+    case += [f"{o}(PLOT,PSDF) = ALL" for o in outputs]
+    extra = [_eigrl(None, 2.0 * f_hi), *_freq_cards(f_lo, f_hi, n_freq), _tabdmp1(damping_ratio),
+             *_base_motion(cards, units, direction, 1.0),
+             _card(["RLOAD1", SET_IDS["dload"], SET_IDS["spcd"], None, None, SET_IDS["tabled"], None, "ACCE"]),
+             _table(SET_IDS["tabled"], "TABLED1", [(0.0, 1.0), (1e5, 1.0)]),
+             _card(["RANDPS", SET_IDS["random"], 1, 1, 1.0, 0.0, SET_IDS["tabrnd"]]),
+             _table(SET_IDS["tabrnd"], "TABRND1", psd_g2hz, log=True)]
     return _write(Path(dst), "111", case, cards, extra)
