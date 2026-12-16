@@ -21,3 +21,6 @@ FILE
 # Inventor のテスト部品と解析フォルダ（make_block.py で作り直せる）
 examples/inventor/*.ipt
 examples/inventor/*/
+
+# キャビティ放射の確認用デッキ（make_cavity_decks.py で作り直せる）
+examples/cavity/

@@ -816,6 +816,13 @@ HEAT_BC_DOC = """
       - {"type": "convection", "faces": [...], "h_w_m2k": 10, "ambient_c": 25}
       - {"type": "radiation", "faces": [...], "emissivity": 0.8, "ambient_c": -270, "view_factor": 1.0}
         （absorptivity も指定可。放射があると非線形で解く）
+      - {"type": "cavity_radiation", "faces": [...], "emissivity": 0.8, "cavity": 1}
+        面どうしの放射（形態係数はソルバが計算）。同じ cavity の面どうしでやりとりする
+        - 開口から抜ける分は 0 K（宇宙）へ。周囲温度は取れない（要るなら囲う面をモデルに入れて温度固定）
+        - 面ごとに別の条件にしてよい（放射率が違う面など）。absorptivity、shadow（既定 true）も指定可
+        - シェルは "facing_point_mm": [x, y, z]（放射する側の点）が要る
+        - 返り値の view_factor_sum は面ごとの形態係数の和（閉じたキャビティなら 1）
+        - 物体の表と裏を両方入れると、その物体による遮蔽がすり抜けることがある（ソルバの制限、README 参照）
       - {"type": "heat_generation", "w": 1.5}  または {"w_m3": ...}      全体の発熱
       - 面は点に最も近い境界要素面から、折れ角 feature_angle_deg 未満でつながる範囲を選ぶ
         （平面・円筒面はひとまとまり。接線でつながるフィレットは同じ面になる）。返り値の area_mm2 で確認する
@@ -911,9 +918,12 @@ def _heat_results(dst: Path, info: dict, response_points_mm, steady: bool) -> di
         total += q
         bal.append(r)
     if steady:
+        note = "正で流入。温度固定面の出入りは残りから求めた値"
+        if any(r["type"] == "cavity_radiation" and r.get("view_factor_sum", {}).get("min", 1.0) < 0.99
+               for r in info["regions"]):
+            note += "。キャビティの開口から 0 K へ抜ける放射は入っていない（温度固定面の値はその分ずれる）"
         out["heat_balance_w"] = {"into_model_by_bc": round(float(total), 6),
-                                 "through_fixed_temperature": round(-float(total), 6),
-                                 "note": "正で流入。温度固定面の出入りは残りから求めた値"}
+                                 "through_fixed_temperature": round(-float(total), 6), "note": note}
     pts = []
     for p, (nid, xyz) in zip(response_points_mm or [], dy.nearest_nodes(cards, response_points_mm or [])):
         k = idx[nid]
@@ -926,6 +936,38 @@ def _heat_results(dst: Path, info: dict, response_points_mm, steady: bool) -> di
     return out
 
 
+def _cavity_check(dst: Path, regions: list[dict]) -> str | None:
+    """キャビティ面ごとの形態係数の和（.OUT の SUM-J）を regions に入れる。1 を超える面があれば警告を返す。"""
+    regs = [r for r in regions if r["type"] == "cavity_radiation" and "chbdy" in r]
+    path = dst.with_suffix(".OUT")
+    if not regs or not path.exists():
+        return None
+    sums: dict[int, float] = {}
+    with open(path, errors="replace") as f:     # 形態係数の表は面の数の 2 乗の行になるので 1 行ずつ読む
+        for line in f:
+            if "SUM-J" in line:
+                p = line.split()     # 要素 ID、SUM-J、面積×和、和、（SHADES などの印）
+                try:
+                    sums[int(p[0])] = float(p[3])
+                except (ValueError, IndexError):
+                    pass
+    worst = (0.0, None)
+    for i, r in enumerate(regions):
+        if not any(r is q for q in regs):
+            continue
+        a, b = r["chbdy"]
+        v = [sums[e] for e in range(a, b + 1) if e in sums]
+        if v:
+            r["view_factor_sum"] = {"min": round(min(v), 4), "mean": round(float(np.mean(v)), 4),
+                                    "max": round(max(v), 4)}
+            if max(v) > worst[0]:
+                worst = (max(v), i)
+    if worst[0] > 1.01:
+        return (f"形態係数の和が 1 を超える面がある（最大 {worst[0]:.3f}、boundary_conditions[{worst[1]}]）。"
+                "物体の表と裏を両方キャビティに入れると、その物体による遮蔽がすり抜けることがある（ソルバの制限）")
+    return None
+
+
 async def heat_steady(deck_path: str, conductivity_w_mk: float, boundary_conditions: list[dict],
                       response_points_mm: list[list[float]] | None = None,
                       feature_angle_deg: float = 45.0) -> dict:
@@ -934,12 +976,17 @@ async def heat_steady(deck_path: str, conductivity_w_mk: float, boundary_conditi
     rep = await run_deck(str(dst), wait_seconds=3600)
     out: dict[str, Any] = {"deck": str(dst), "solution": info["solution"], "terminated": rep.get("terminated"),
                            "fatal_messages": rep.get("fatal_messages")}
+    warn = [w for w in [await asyncio.to_thread(_cavity_check, dst, info["regions"])] if w]
     if rep.get("terminated") != "NORMALLY":
         out["regions"] = [{k: v for k, v in r.items() if not k.startswith("_")} for r in info["regions"]]
+        if warn:
+            out["warning"] = " / ".join(warn)
         return out
     log = dst.with_suffix(".LOG").read_text(errors="replace")
     if "E5074" in log or "E5078" in log:
-        out["warning"] = "非線形の反復が収束していない（E5074/E5078）。結果は信用できない"
+        warn.insert(0, "非線形の反復が収束していない（E5074/E5078）。結果は信用できない")
+    if warn:
+        out["warning"] = " / ".join(warn)
     res = await asyncio.to_thread(_heat_results, dst, info, response_points_mm, True)
     out["regions"] = info["regions"]
     out.update(res)
@@ -948,7 +995,8 @@ async def heat_steady(deck_path: str, conductivity_w_mk: float, boundary_conditi
 
 heat_steady.__doc__ = """定常熱伝導解析（放射が無ければ線形、あれば非線形 SOL 153）。温度は ℃。
     deck_path は静解析デッキ（inventor_prepare_model の deck など。拘束は無視する）。""" + HEAT_BC_DOC + """
-    - 返り値: 境界条件ごとの選んだ面の面積・熱量、最高・最低温度（節点と位置）、最大熱流束、熱収支、指定点の温度
+    - 返り値: 境界条件ごとの選んだ面の面積・熱量（キャビティ面は形態係数の和）、最高・最低温度（節点と位置）、
+      最大熱流束、熱収支、指定点の温度
     """
 mcp.tool()(heat_steady)
 
@@ -966,12 +1014,17 @@ async def heat_transient(deck_path: str, conductivity_w_mk: float, specific_heat
     rep = await run_deck(str(dst), wait_seconds=7200)
     out: dict[str, Any] = {"deck": str(dst), "solution": info["solution"], "terminated": rep.get("terminated"),
                            "fatal_messages": rep.get("fatal_messages")}
+    warn = [w for w in [await asyncio.to_thread(_cavity_check, dst, info["regions"])] if w]
     if rep.get("terminated") != "NORMALLY":
         out["regions"] = [{k: v for k, v in r.items() if not k.startswith("_")} for r in info["regions"]]
+        if warn:
+            out["warning"] = " / ".join(warn)
         return out
     log = dst.with_suffix(".LOG").read_text(errors="replace")
     if "E5074" in log or "E5078" in log:
-        out["warning"] = "非線形の反復が収束していない時刻がある（E5074/E5078）。dt_s を小さくして確かめる"
+        warn.insert(0, "非線形の反復が収束していない時刻がある（E5074/E5078）。dt_s を小さくして確かめる")
+    if warn:
+        out["warning"] = " / ".join(warn)
     res = await asyncio.to_thread(_heat_results, dst, info, response_points_mm, False)
     out["regions"] = info["regions"]
     out.update(res)

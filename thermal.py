@@ -23,6 +23,7 @@ import dynamics as dy
 
 SIGMA_SI = 5.670374419e-8
 TABS = 273.15
+CAVITY_GROUND = 1e-6   # キャビティ面から 0 K への形態係数（定常の収束用）
 IDS = {"tempbc": 9101, "load": 9102, "nlparm": 9103, "tstep": 9104, "tinit": 9105,
        "dload": 9106, "pconv": 9200, "radm": 9300, "hmat": 9400}
 
@@ -46,6 +47,13 @@ def _units(units: str) -> dict:
 
 
 # ------------------------------------------------------------------ mesh
+def _flip(nodes: list[int]) -> list[int]:
+    """要素面の節点の並びを裏返す（隅 a,b,c,(d) → a,(d),c,b、中間節点も対応させる）。"""
+    nc = 4 if len(nodes) in (4, 8) else 3
+    c, m = nodes[:nc], nodes[nc:]
+    return [c[0]] + c[1:][::-1] + m[::-1]
+
+
 class Mesh:
     def __init__(self, cards):
         self.cards = cards
@@ -104,6 +112,7 @@ class Mesh:
             a = float(np.linalg.norm(n)) / 2
             if key in cen and np.dot(n, p.mean(axis=0) - cen[key]) < 0:   # ソリッドは外向きにそろえる
                 n = -n
+                nodes = _flip(nodes)    # CHBDYG は節点の右ねじの向きが表面（放射する側）
             out.append({"nodes": nodes, "c": p.mean(axis=0), "n": n / (2 * a) if a else n, "a": a})
         self._faces = out
         return out
@@ -192,6 +201,9 @@ def write_heat(src, dst, conductivity: float, bcs: list[dict], specific_heat: fl
     ambient: dict[str, int] = {}
     tloads: list[int] = []      # 非定常の TLOAD1 の ID
     n_dyn = 0
+    cavities: dict[int, bool] = {}   # キャビティ ID → 第三の面による遮蔽を計算するか
+    cavity_faces: list[int] = []     # キャビティに入れた CHBDYG
+    view_id = 9900
 
     def table(points) -> int:
         """時間の表（TABLED1）を作って ID を返す。"""
@@ -265,8 +277,18 @@ def write_heat(src, dst, conductivity: float, bcs: list[dict], specific_heat: fl
         else:
             if not sel:
                 raise ValueError(f"{kind}: faces（面上の点 mm）が必要")
-            radmid = None
-            if kind == "radiation":
+            radmid = iview = None
+            if kind == "cavity_radiation":
+                if b.get("ambient_c") is not None or b.get("profile_c"):
+                    # 周囲の要素（RADCAV の ELEAMB）は、このソルバでは周囲温度に張りついて使えない
+                    raise ValueError("cavity_radiation は周囲温度を取らない（キャビティの外へ抜ける分は 0 K へ）。"
+                                     "周囲の温度が要るときは、囲う面（シュラウドなど）もモデルに入れて温度を固定する")
+                icav = int(b.get("cavity", 1))
+                cavities[icav] = cavities.get(icav, True) and bool(b.get("shadow", True))
+                iview = view_id
+                extra.append(dy._card(["VIEW", view_id, icav, b.get("shade", "BOTH").upper()]))
+                view_id += 1
+            if kind in ("radiation", "cavity_radiation"):
                 radmid = radm_id
                 extra.append(dy._card(["RADM", radm_id, float(b.get("absorptivity", b["emissivity"])),
                                        float(b["emissivity"])]))
@@ -275,11 +297,21 @@ def write_heat(src, dst, conductivity: float, bcs: list[dict], specific_heat: fl
             first = eid
             for i in sel:
                 nd = faces_all[i]["nodes"]
+                if kind == "cavity_radiation" and mesh.is_shell:
+                    # シェルは表裏が決まらないので、放射する側の点 facing_point_mm で向きを決める
+                    fp = b.get("facing_point_mm")
+                    if fp is None:
+                        raise ValueError("シェルのキャビティ放射には facing_point_mm（放射する側の点）が要る")
+                    if np.dot(faces_all[i]["n"], np.asarray(fp, float) - faces_all[i]["c"]) < 0:
+                        nd = _flip(nd)
                 typ = {3: "AREA3", 4: "AREA4", 6: "AREA6", 8: "AREA8"}[len(nd)]
-                extra.append(dy._card(["CHBDYG", eid, None, typ, None, None, radmid, None, None, *nd]))   # 欄 7 が RADMID（MSC と同じ）
+                # 欄 5 が IVIEW、欄 7 が RADMID（MSC の IVIEWF・RADMIDF と同じ位置）。表面は節点の右ねじの向き
+                extra.append(dy._card(["CHBDYG", eid, None, typ, iview, None, radmid, None, None, *nd]))
                 eid += 1
             hb = list(range(first, eid))
             reg["chbdy"] = [first, eid - 1]
+            if kind == "cavity_radiation":
+                cavity_faces.extend(hb)
             if kind in ("heat_flux", "heat_load"):
                 q = b["w_m2"] if kind == "heat_flux" else b["w"] / (area * 1e-6)
                 sid = load_sid(b)
@@ -299,9 +331,22 @@ def write_heat(src, dst, conductivity: float, bcs: list[dict], specific_heat: fl
                 extra += [dy._card(["RADBC", ta, float(b.get("view_factor", 1.0)), None, h]) for h in hb]
                 reg.update({"emissivity": b["emissivity"], "ambient_c": b.get("ambient_c"), "profile_c": b.get("profile_c"),
                             "view_factor": b.get("view_factor", 1.0)})
+            elif kind == "cavity_radiation":
+                reg.update({"cavity": icav, "emissivity": b["emissivity"], "absorptivity": b.get("absorptivity")})
             else:
                 raise ValueError(f"未対応の境界条件: {kind}")
         regions.append(reg)
+
+    # キャビティ（VIEW で面をまとめ、RADCAV・RADSET で有効にする）。開口から抜ける分は 0 K へ
+    for icav, shadow in cavities.items():
+        extra.append(dy._card(["RADCAV", icav, None, "YES" if shadow else "NO"]))
+    if cavities:
+        extra.append(dy._card(["RADSET", *sorted(cavities)]))
+        if transient is None:
+            # キャビティ放射だけでつながる物体があると、定常の反復が特異（E5049）になって止まる（E5076）。
+            # 0 K へのごく弱い放射（F = 1e-6、放射量の 1e-6 倍）を足すと解ける
+            g0 = amb_grid({"ambient_c": -TABS})
+            extra += [dy._card(["RADBC", g0, CAVITY_GROUND, None, h]) for h in cavity_faces]
 
     if not tempbc and not ambient and transient is None:
         raise ValueError("定常解析には温度固定・対流・放射のどれかが要る（温度が決まらない）")
@@ -316,7 +361,8 @@ def write_heat(src, dst, conductivity: float, bcs: list[dict], specific_heat: fl
             rho = dy._num(f[5]) if len(f) > 5 and f[5].strip() else None
             cp = specific_heat * u["cp"] if specific_heat else None
             extra.append(dy._card(["MAT4", int(f[1]), conductivity * u["k"], cp, rho]))
-    if any(r["type"] == "radiation" for r in regions):
+    if any(r["type"] in ("radiation", "cavity_radiation") for r in regions):
+        nonlinear = True
         extra += [f"PARAM,SIGMA,{u['sigma']:.6E}", f"PARAM,TABS,{TABS}"]
 
     case = ["TITLE = HEAT TRANSFER", "THERMAL(PLOT) = ALL", "FLUX(PLOT) = ALL", "SPCFORCES(PLOT) = ALL"]
@@ -342,9 +388,10 @@ def write_heat(src, dst, conductivity: float, bcs: list[dict], specific_heat: fl
         sol = "NONLINEAR STEADY STATE HEAT TRANSFER"
         case.append(f"NLPARM = {IDS['nlparm']}")
         extra.append(dy._card(["NLPARM", IDS["nlparm"]]))
-        if any(r["type"] == "radiation" for r in regions):
-            # 放射の反復の出発点（指定が無ければ周囲温度の平均）
-            t0 = np.mean([r["ambient_c"] for r in regions if "ambient_c" in r])
+        if any(r["type"] in ("radiation", "cavity_radiation") for r in regions):
+            # 放射の反復の出発点（周囲温度と固定温度の平均。どちらも無ければ 20 ℃）
+            ts = [r[k] for r in regions for k in ("ambient_c", "value_c") if r.get(k) is not None]
+            t0 = np.mean(ts) if ts else 20.0
             case.append(f"TEMPERATURE(INITIAL) = {IDS['tinit']}")
             extra.append(dy._card(["TEMPD", IDS["tinit"], float(t0)]))
     else:
