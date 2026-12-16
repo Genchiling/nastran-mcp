@@ -146,7 +146,8 @@ def _write(path: Path, sol: str, case: list[str], cards: list[list[str]], extra:
 
 
 def _eigrl(n_modes: int | None, f_max: float | None, f_min: float | None = None) -> str:
-    return _card(["EIGRL", SET_IDS["method"], f_min, f_max, n_modes])
+    fl = lambda v: None if v is None else float(v)
+    return _card(["EIGRL", SET_IDS["method"], fl(f_min), fl(f_max), None if n_modes is None else int(n_modes)])
 
 
 # ------------------------------------------------------------------ writers
@@ -209,6 +210,78 @@ def write_frequency_response(src: str | Path, dst: str | Path, direction: str,
              _card(["RLOAD1", SET_IDS["dload"], SET_IDS["spcd"], None, None, SET_IDS["tabled"], None, "ACCE"]),
              _table(SET_IDS["tabled"], "TABLED1", profile_g)]
     return _write(Path(dst), "111", case, cards, extra)
+
+
+def _max_id(cards, names: set[str]) -> int:
+    m = 0
+    for c in cards:
+        if _card_name(c[0]) in names:
+            f = _fields(c)
+            try:
+                m = max(m, int(f[1]))
+            except (ValueError, IndexError):
+                pass
+    return m
+
+
+def write_response_spectrum(src: str | Path, dst: str | Path, direction: str,
+                            spectrum_g: list[tuple[float, float]], damping_ratio: float = 0.02,
+                            n_modes: int | None = None, f_max: float | None = None,
+                            combination: str = "SRSS") -> tuple[Path, int]:
+    """応答スペクトル解析（SOL 103 ＋ PARAM,SCRSPEC）。spectrum_g: [(Hz, 加速度 g)]。
+    Autodesk Nastran は SUPORT を要求する。拘束節点を RBE2 で 1 点（基礎点）にまとめ、
+    基礎点の加振方向に SUPORT と大質量（CONM2）を置く（大質量法）。基礎が動かないので
+    固有モードは固定基礎のものと一致する。剛体モード（≈0 Hz）は EIGRL の下限 0.1 Hz で除く。
+    戻り値は (デッキ, 基礎点の節点 ID)。"""
+    head, cards = split_deck(src)
+    units = deck_units(cards)
+    comp = {"X": 1, "Y": 2, "Z": 3}[direction.upper()]
+    grids = base_grids(cards)
+    if not grids:
+        raise ValueError("SPC1（拘束）が無い。基礎になる面を拘束しておく")
+    spc_comp = next(_fields(k)[2] for k in cards
+                    if _card_name(k[0]) == "SPC1" and int(_fields(k)[1]) == 1)
+    xyz = grid_coords(cards)
+    c = [sum(xyz[g][k] for g in grids) / len(grids) for k in range(3)]
+    # 大質量：モデル寸法³ × 最大密度 × 1e6（構造の質量より十分大きければよい）
+    pts = list(xyz.values())
+    size = max(max(p[k] for p in pts) - min(p[k] for p in pts) for k in range(3))
+    rho = 0.0
+    for k in cards:
+        if _card_name(k[0]) == "MAT1":
+            try:
+                rho = max(rho, float(re.sub(r"(?<=[0-9.])([+-])(\d+)$", r"e\1\2", _fields(k)[5])))
+            except (ValueError, IndexError):
+                pass
+    big = max(size ** 3 * (rho or 1.0) * 1e6, 1e3)
+    g0 = _max_id(cards, {"GRID"}) + 1
+    eid = _max_id(cards, {"CTETRA", "CHEXA", "CPENTA", "CPYRAM", "CQUAD4", "CTRIA3", "CQUAD8",
+                          "CTRIA6", "CBAR", "CBEAM", "CROD", "CONM2", "RBE2", "RBE3", "CELAS1",
+                          "CELAS2", "CBUSH"}) + 1
+    # 基礎の SPC1 は外し、基礎点で加振方向以外を拘束する
+    cards = [k for k in cards if not (_card_name(k[0]) == "SPC1" and int(_fields(k)[1]) == 1)]
+    fixed = "".join(str(d) for d in range(1, 7) if d != comp)
+    g = _scale(units)["g"]
+    case = ["TITLE = RESPONSE SPECTRUM", f"METHOD = {SET_IDS['method']}", "SPC = 1",
+            f"SDAMPING = {SET_IDS['sdamp']}", f"DLOAD = {SET_IDS['spec']}",
+            "DISPLACEMENT(PLOT) = ALL", "ACCELERATION(PLOT) = ALL", "STRESS(PLOT) = ALL"]
+    if n_modes is None and f_max is None:
+        f_max = spectrum_g[-1][0]
+    extra = [_card(["GRID", g0, None, *[float(v) for v in c]]),
+             _card(["RBE2", eid, g0, int(spc_comp), *grids]),
+             _card(["CONM2", eid + 1, g0, None, float(big)]),
+             _card(["SPC1", 1, int(fixed), g0]),
+             _card(["SUPORT", g0, comp]),
+             _eigrl(n_modes, f_max, 0.1),
+             _tabdmp1(damping_ratio),
+             "PARAM,SCRSPEC,ON",
+             f"PARAM,OPTION,{combination.upper()}",
+             _card(["DTI", "SPECSEL", SET_IDS["spec"], None, "A", SET_IDS["spectab"], float(damping_ratio)]),
+             # 両対数で補間。範囲外は端の値で一定（低い側 0.01 Hz、高い側 1e6 Hz まで延ばす）
+             _table(SET_IDS["spectab"], "TABLED1",
+                    [(0.01, spectrum_g[0][1] * g)] + [(f, a * g) for f, a in spectrum_g]
+                    + [(1e6, spectrum_g[-1][1] * g)], log=True)]
+    return _write(Path(dst), "103", case, cards, extra), g0
 
 
 def write_random(src: str | Path, dst: str | Path, direction: str, psd_g2hz: list[tuple[float, float]],

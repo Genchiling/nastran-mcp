@@ -689,5 +689,123 @@ async def random_vibration(deck_path: str, direction: str, psd_g2hz: list[list[f
     return out
 
 
+def _num(s: str) -> float:
+    return float(re.sub(r"(?<=[0-9.])([+-])(\d+)$", r"e\1\2", s))
+
+
+def _parse_modal_out(out_path: Path) -> dict:
+    """.OUT から固有振動数・有効質量（T1-T3）・構造質量（CONM2 などを除く PART の合計）を読む。"""
+    lines = out_path.read_text(errors="replace").splitlines()
+    freqs: dict[int, float] = {}
+    eff: dict[int, list[float]] = {}
+    mass = 0.0
+    sec = None
+    row = re.compile(r"^\s+(\d+)\s+([-+0-9.E]+(?:\s+[-+0-9.E]+){5,})\s*$")
+    for l in lines:
+        if "R E A L   E I G E N V A L U E S" in l:
+            sec = "eig"; continue
+        if "M O D A L   E F F E C T I V E   M A S S" in l and "P E R C E N T" not in l:
+            sec = "eff"; continue
+        if "P A R T   D E F I N I T I O N" in l:
+            sec = "part"; continue
+        if sec == "part":
+            m = re.match(r"^\s+\d+\s+\d+\s+[A-Z]+\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)", l)
+            if m:
+                mass += _num(m.group(4))
+            elif l.strip().startswith("TOTAL"):
+                sec = None
+            continue
+        m = row.match(l)
+        if not m or sec not in ("eig", "eff"):
+            if sec in ("eig", "eff") and l.strip().startswith(("MAXIMUM", "TOTAL")):
+                sec = None
+            continue
+        v = [_num(x) for x in m.group(2).split()]
+        if sec == "eig":
+            freqs[int(m.group(1))] = v[2]
+        else:
+            eff[int(m.group(1))] = v[:3]
+    return {"freqs": freqs, "eff": eff, "mass": mass}
+
+
+@mcp.tool()
+async def response_spectrum(deck_path: str, direction: str, spectrum_g: list[list[float]],
+                            damping_ratio: float = 0.02, combination: str = "SRSS",
+                            f_max_hz: float | None = None, n_modes: int | None = None,
+                            response_points_mm: list[list[float]] | None = None) -> dict:
+    """応答スペクトル解析（衝撃応答スペクトル SRS など）。拘束（SPC 1）した節点すべてを基礎として direction（X/Y/Z）に加振。
+    - spectrum_g: [[Hz, 応答加速度 g], ...]（間は線形補間、範囲外は端の値）
+    - damping_ratio: スペクトルの減衰比（Q=10 なら 0.05）。モード減衰も同じ値
+    - combination: モード合成 SRSS / ABS / NRL / CQC
+    - f_max_hz / n_modes: 使うモード（既定はスペクトルの上限周波数まで）
+    - 仕組み: 基礎を RBE2 で 1 点にまとめ、大質量＋SUPORT で加振（固定基礎のモードと一致）
+    - 返り値: モードごとの振動数と有効質量比、最大加速度（g、モード寄与の合成。剛体分＝ZPA は含まない）、
+      最大相対変位（mm）、最大 von Mises（MPa）、指定点の応答
+    """
+    import dynamics as dy
+    direction = direction.upper()
+    combination = combination.upper()
+    if combination not in ("SRSS", "ABS", "NRL", "CQC"):
+        raise ValueError("combination は SRSS / ABS / NRL / CQC")
+    spec = sorted((float(f), float(a)) for f, a in spectrum_g)
+    dst = _work_path(deck_path, f"rspec_{direction}")
+    _, base = dy.write_response_spectrum(deck_path, dst, direction, spec, damping_ratio,
+                                         n_modes=n_modes, f_max=f_max_hz, combination=combination)
+    rep = await run_deck(str(dst), wait_seconds=3600)
+    out: dict[str, Any] = {"deck": str(dst), "terminated": rep.get("terminated"),
+                           "fatal_messages": rep.get("fatal_messages"),
+                           "input": {"direction": direction, "spectrum_g": spec,
+                                     "damping_ratio": damping_ratio, "combination": combination}}
+    if rep.get("terminated") != "NORMALLY":
+        return out
+    comp = "XYZ".index(direction)
+    info = _parse_modal_out(dst.with_suffix(".OUT"))
+    M = info["mass"] or 1.0
+    modes = []
+    for k in sorted(info["freqs"]):
+        e = info["eff"].get(k, [0.0, 0.0, 0.0])
+        modes.append({"mode": k, "freq_hz": round(info["freqs"][k], 4),
+                      "eff_mass_pct_xyz": [round(100 * x / M, 2) for x in e]})
+    out["modes"] = modes
+    out["eff_mass_pct_total_in_direction"] = round(sum(m["eff_mass_pct_xyz"][comp] for m in modes), 2)
+
+    _, cards = dy.split_deck(dst)
+    model = await asyncio.to_thread(_read_op2, str(dst.with_suffix(".OP2")))
+    G = model.g_accel
+    acc = next(iter(model.accelerations.values()))
+    nids = acc.node_gridtype[:, 0]
+    keep = nids != base
+    a = np.abs(acc.data[0, :, :3]) / G
+    a_tot = np.linalg.norm(a, axis=1)
+    j = int(np.argmax(np.where(keep, a[:, comp], -1)))
+    j2 = int(np.argmax(np.where(keep, a_tot, -1)))
+    out["max_accel"] = {"g": round(float(a[j, comp]), 4), "node": int(nids[j]), "component": direction}
+    out["max_accel_total"] = {"g": round(float(a_tot[j2]), 4), "node": int(nids[j2])}
+    d = None
+    if getattr(model, "displacements", None):
+        dsp = next(iter(model.displacements.values()))
+        d = np.abs(dsp.data[0, :, :3])
+        dm = np.linalg.norm(d, axis=1)
+        k = int(np.argmax(np.where(keep, dm, -1)))
+        out["max_displacement_mm"] = {"value": round(float(dm[k]), 6), "node": int(nids[k]),
+                                      "note": "基礎に対する相対変位"}
+    summ = await results_summary(str(dst.with_suffix(".OP2")))
+    vm = next(iter(summ.get("max_stress", {}).values()), {})
+    if vm:
+        out["max_stress_mpa"] = {n.split(".")[-1]: {"von_mises": round(v["max"], 4), "element": v["element"]}
+                                 for n, v in vm.items()}
+    pts = []
+    for p, (nid, xyz) in zip(response_points_mm or [], dy.nearest_nodes(cards, response_points_mm or [])):
+        col = int(np.where(nids == nid)[0][0])
+        pts.append({"point_mm": p, "node": nid, "node_mm": xyz, "accel_g": round(float(a[col, comp]), 4),
+                    "accel_total_g": round(float(a_tot[col]), 4),
+                    **({"disp_mm": round(float(np.linalg.norm(d[col])), 6)} if d is not None else {})})
+    if pts:
+        out["response_points"] = pts
+    out["note"] = ("各応答はモード寄与の合成値（符号なし）。加速度は基礎の剛体運動（ZPA）を含まないので、"
+                   "高い周波数のモードを取りきれない点では ZPA を足して見る")
+    return out
+
+
 if __name__ == "__main__":
     mcp.run()

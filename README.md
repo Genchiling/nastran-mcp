@@ -80,7 +80,8 @@ Inventor Nastran 2026 のソルバ（`Nastran.exe`）を MCP から動かすサ�
 - `modal_analysis(deck_path, n_modes, f_max_hz)`
   - 固有値解析（SOL 103）
   - 固有振動数と、モードごとに主に動く方向（並進成分の割合）を返す
-  - 有効質量は、この版の Nastran では出力させる方法が見つからず未対応
+  - 有効質量は返さない（SOL 103 単独では出力されない）
+    - `response_spectrum` の結果には含まれる
 - `sine_vibration(deck_path, direction, profile_g, damping_ratio, response_points_mm)`
   - 正弦波の基礎加振（モード周波数応答、SOL 111）
   - 加振の与え方
@@ -109,6 +110,25 @@ Inventor Nastran 2026 のソルバ（`Nastran.exe`）を MCP から動かすサ�
     - OP2 の PSD テーブルを pyNastran で読めない
     - OP2 が数百 MB になる
   - ソルバの RMS とは一致を確認済み（下の検証）
+- `response_spectrum(deck_path, direction, spectrum_g, damping_ratio, combination, f_max_hz, response_points_mm)`
+  - 応答スペクトル解析（衝撃の SRS など）
+  - `spectrum_g` は [[Hz, g], ...] で、点の間は両対数で補間する
+    - 範囲外は端の値で一定
+  - `damping_ratio` はスペクトルの減衰比（Q = 10 なら 0.05）
+    - モード減衰も同じ値にする
+  - `combination` はモード合成の方法：SRSS / ABS / NRL / CQC
+  - 使うモードは、既定でスペクトルの上限周波数まで（`f_max_hz` / `n_modes` で変えられる）
+  - 加振の与え方
+    - Autodesk Nastran の応答スペクトル（`PARAM,SCRSPEC`）は SUPORT を要求する
+    - 拘束節点を RBE2 で 1 点（基礎点）にまとめ、その点に大質量（CONM2）と SUPORT を置く（大質量法）
+    - 基礎はほぼ動かないので、モードは固定基礎のものと一致する
+    - 剛体モードは EIGRL の下限 0.1 Hz で除く
+  - 返すもの
+    - モードごとの振動数と有効質量比（.OUT から読む）
+    - 最大加速度（g）、最大相対変位（mm）、最大 von Mises（MPa）
+    - 指定点の応答
+  - 応答はモード寄与の合成値で、符号はない
+    - 加速度は基礎の剛体運動（ZPA）を含まない
 - Inventor の API では動的解析の入力（加振・PSD・減衰）を指定できない
   - そのため Inventor にはメッシュと拘束だけを任せている
 
@@ -218,6 +238,14 @@ claude mcp add --scope user inventor-nastran -- C:\Github\nastran_mcp\.venv\Scri
       - ソルバ自身のランダム応答出力では 54.34 Grms（差 0.15%）
       - Miles の式でも約 56 Grms
     - 最大変位 RMS 0.19635 mm（ソルバの値と一致）
+  - 応答スペクトル Z、SRSS
+    - モードは固定基礎と一致（818.7 / 1594 / 4904 Hz）
+    - Z の有効質量比は 1 次 61.1%、3 次 19.3%（梁理論 61.3%、18.8%）
+    - 10 g 一定・ζ = 0.02 の場合
+      - 先端 17.76 g（1 次と 3 次の寄与 1.566 と 0.839 の SRSS × 10 g）
+      - 先端変位 0.00578 mm（1 次の理論 0.00580 mm）
+    - 100 Hz 10 g → 2000 Hz 100 g → 10 kHz 100 g、ζ = 0.05 の場合
+      - 先端 115.7 g（両対数補間での理論 115.1 g）
 
 - `make_plate.py` で片持ち板を作る
   - Al、100×20×1 mm、CQUAD4
