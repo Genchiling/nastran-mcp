@@ -90,6 +90,38 @@ def base_grids(cards: list[list[str]], spc_id: int = 1) -> list[int]:
     return sorted(set(grids))
 
 
+def grid_coords(cards: list[list[str]]) -> dict[int, tuple[float, float, float]]:
+    """GRID / GRID* の座標（デッキ単位、基本座標系のみ想定）。"""
+    out = {}
+    for c in cards:
+        if _card_name(c[0]) != "GRID":
+            continue
+        f = _fields(c)
+        def num(x):
+            x = x.strip()
+            if not x:
+                return 0.0
+            x = re.sub(r"(?<=[0-9.])([+-])(\d+)$", r"e\1\2", x)   # 1.0+3 → 1.0e+3
+            return float(x)
+        out[int(f[1])] = (num(f[3]), num(f[4]), num(f[5]))
+    return out
+
+
+def nearest_nodes(cards, points_mm: list[list[float]]) -> list[tuple[int, list[float]]]:
+    """点(mm) に最も近い節点（ID と座標 mm）。"""
+    import numpy as np
+    units = deck_units(cards)
+    L = _scale(units)["length"]
+    g = grid_coords(cards)
+    ids = np.array(list(g.keys()))
+    xyz = np.array(list(g.values())) * L
+    out = []
+    for p in points_mm:
+        i = int(np.argmin(((xyz - np.asarray(p, float)) ** 2).sum(axis=1)))
+        out.append((int(ids[i]), [round(float(v), 4) for v in xyz[i]]))
+    return out
+
+
 def _scale(units: str) -> dict:
     """デッキ単位 → mm・N・MPa への倍率。加速度の 1 g をデッキ単位で。"""
     if units == "CM":

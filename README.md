@@ -81,6 +81,18 @@ Inventor Nastran 2026 のソルバ（`Nastran.exe`）を MCP から動かすサ�
   - 固有値解析（SOL 103）
   - 固有振動数と、モードごとに主に動く方向（並進成分の割合）を返す
   - 有効質量は、この版の Nastran では出力させる方法が見つからず未対応
+- `sine_vibration(deck_path, direction, profile_g, damping_ratio, response_points_mm)`
+  - 正弦波の基礎加振（モード周波数応答、SOL 111）
+  - 加振の与え方
+    - 拘束した節点すべてを基礎として、X/Y/Z 方向に強制加速度を与える
+    - SPCD と RLOAD1（TYPE=ACCE）を使う
+  - `profile_g` は [[Hz, g（片振幅）], ...] で、点の間は線形補間する
+  - 減衰は全モード一定の臨界減衰比（Q = 1/(2ζ)）
+  - 返すもの
+    - 全節点での最大応答（g）、その周波数・節点・伝達率
+    - 最大変位（mm、絶対変位）
+    - 指定点の加振方向の応答曲線
+  - 応力の出力は未対応
 - Inventor の API では動的解析の入力（加振・PSD・減衰）を指定できない
   - そのため Inventor にはメッシュと拘束だけを任せている
 
@@ -175,6 +187,15 @@ claude mcp add --scope user inventor-nastran -- C:\Github\nastran_mcp\.venv\Scri
     - 反力の合計 99.97 N
   - 上面に圧力 0.01 MPa を足した場合
     - 最大変位 0.310 mm（理論 0.312 mm）
+
+- 同じブロックで動的解析（基礎は端面）
+  - モード
+    - 1 次 818.8 Hz（Z 曲げ、梁理論 816 Hz）
+    - 2 次 1594 Hz（Y 曲げ）
+  - 正弦波 Z 1 g、ζ = 0.02
+    - 先端のピークは 818.6 Hz で 39.0 g
+    - 理論値はモード寄与 1.566 × Q 25 ≈ 39.2
+    - 20 Hz・0.5 g での基礎変位 0.311 mm（理論 0.3105 mm）
 
 - `make_plate.py` で片持ち板を作る
   - Al、100×20×1 mm、CQUAD4

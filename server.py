@@ -271,9 +271,11 @@ def _read_op2(path: str):
     model.stop_on_unclosed_file = False
     model.read_op2(str(p), build_dataframe=False)
     model.units_note = "デッキの単位のまま"
-    if _deck_units(p) == "CM":
+    units = _deck_units(p)
+    model.g_accel = 9806.65 if units in (None, "MM", "CM") else 9.80665   # 1 g（読み込み後の単位で）
+    if units == "CM":
         _cgs_to_mm(model)
-        model.units_note = "Inventor の cm-dyn 系から mm・N・MPa に換算済み"
+        model.units_note = "Inventor の cm-dyn 系から mm・N・MPa・mm/s² に換算済み"
     return model
 
 
@@ -293,8 +295,10 @@ def _deck_units(op2: Path) -> str | None:
 
 def _cgs_to_mm(model):
     """cm → mm、dyn → N、dyn/cm² → MPa、dyn·cm → N·mm にその場で換算する。"""
-    for sc, obj in getattr(model, "displacements", {}).items():
-        obj.data[:, :, :3] *= 10.0
+    for table in ("displacements", "velocities", "accelerations", "eigenvectors"):
+        for sc, obj in getattr(model, table, {}).items():
+            if table != "eigenvectors":
+                obj.data[:, :, :3] *= 10.0
     for sc, obj in getattr(model, "spc_forces", {}).items():
         obj.data[:, :, :3] *= 1e-5
         obj.data[:, :, 3:] *= 1e-4
@@ -350,6 +354,8 @@ async def results_summary(op2_path: str, top_n: int = 3) -> dict:
     for sc, obj in res.get("displacements", {}).items():
         data = obj.data  # (ntimes, nnodes, 6)
         nids = obj.node_gridtype[:, 0]
+        if np.iscomplexobj(data):
+            data = np.abs(data)
         mag = np.linalg.norm(data[:, :, :3], axis=2)
         per = []
         for it in range(data.shape[0]):
@@ -529,6 +535,78 @@ async def modal_analysis(deck_path: str, n_modes: int | None = 10, f_max_hz: flo
     dirs = _mode_directions(op2)
     out["modes"] = [{"mode": i + 1, "freq_hz": f, **({k: v for k, v in dirs[i].items() if k != "mode"}
                                                      if i < len(dirs) else {})} for i, f in enumerate(freqs)]
+    return out
+
+
+def _interp_profile(profile, f):
+    xs = np.array([p[0] for p in profile], float)
+    ys = np.array([p[1] for p in profile], float)
+    return np.interp(f, xs, ys)
+
+
+def _curve(freqs, vals, n=80):
+    """曲線を n 点程度に間引く（ピークは残す）。"""
+    idx = set(np.linspace(0, len(freqs) - 1, min(n, len(freqs))).astype(int).tolist())
+    idx.add(int(np.argmax(vals)))
+    return [[round(float(freqs[i]), 3), round(float(vals[i]), 5)] for i in sorted(idx)]
+
+
+@mcp.tool()
+async def sine_vibration(deck_path: str, direction: str, profile_g: list[list[float]],
+                         damping_ratio: float = 0.02, response_points_mm: list[list[float]] | None = None,
+                         n_freq: int = 200) -> dict:
+    """正弦波の基礎加振（モード周波数応答、SOL 111）。
+    - 拘束（SPC 1）した節点すべてを基礎として、direction（X/Y/Z）に強制加速度を与える
+    - profile_g: [[周波数 Hz, 加速度 g（片振幅）], ...]（2 点以上、間は線形補間）
+    - damping_ratio: 全モード一定の臨界減衰比（Q = 1/(2ζ)）
+    - response_points_mm: 応答を見たい点（最寄り節点を使う）。加振方向成分の曲線を返す
+    - 返り値: 全節点での最大応答（g）とその周波数・節点、各応答点のピークと伝達率、最大変位（mm）
+    """
+    import dynamics as dy
+    direction = direction.upper()
+    prof = sorted((float(f), float(a)) for f, a in profile_g)
+    dst = _work_path(deck_path, f"sine_{direction}")
+    dy.write_frequency_response(deck_path, dst, direction, prof, damping_ratio, n_freq=n_freq)
+    rep = await run_deck(str(dst), wait_seconds=3600)
+    out: dict[str, Any] = {"deck": str(dst), "terminated": rep.get("terminated"),
+                           "fatal_messages": rep.get("fatal_messages"),
+                           "input": {"direction": direction, "profile_g": prof, "damping_ratio": damping_ratio}}
+    if rep.get("terminated") != "NORMALLY":
+        return out
+    _, cards = dy.split_deck(dst)
+    model = await asyncio.to_thread(_read_op2, str(dst.with_suffix(".OP2")))
+    G = model.g_accel                                           # 読み込み時に mm 系へ換算済み
+    acc = next(iter(model.accelerations.values()))
+    freqs = np.asarray(acc._times, float)
+    nids = acc.node_gridtype[:, 0]
+    comp = "XYZ".index(direction)
+    a_dir = np.abs(acc.data[:, :, comp]) / G                    # g
+    a_tot = np.linalg.norm(np.abs(acc.data[:, :, :3]), axis=2) / G
+    inp = _interp_profile(prof, freqs)
+    i, j = np.unravel_index(int(np.argmax(a_dir)), a_dir.shape)
+    out["max_response"] = {"accel_g": round(float(a_dir[i, j]), 4), "freq_hz": round(float(freqs[i]), 3),
+                           "node": int(nids[j]), "transmissibility": round(float(a_dir[i, j] / inp[i]), 3),
+                           "component": direction}
+    i2, j2 = np.unravel_index(int(np.argmax(a_tot)), a_tot.shape)
+    out["max_response_total"] = {"accel_g": round(float(a_tot[i2, j2]), 4),
+                                 "freq_hz": round(float(freqs[i2]), 3), "node": int(nids[j2])}
+    if getattr(model, "displacements", None):
+        dsp = next(iter(model.displacements.values()))
+        dm = np.linalg.norm(np.abs(dsp.data[:, :, :3]), axis=2)    # mm（絶対変位、基礎の動きを含む）
+        k, l = np.unravel_index(int(np.argmax(dm)), dm.shape)
+        out["max_displacement_mm"] = {"value": round(float(dm[k, l]), 6), "freq_hz": round(float(freqs[k]), 3),
+                                      "node": int(nids[l])}
+    pts = []
+    for p, (nid, xyz) in zip(response_points_mm or [], dy.nearest_nodes(cards, response_points_mm or [])):
+        col = int(np.where(nids == nid)[0][0])
+        v = a_dir[:, col]
+        m = int(np.argmax(v))
+        pts.append({"point_mm": p, "node": nid, "node_mm": xyz, "peak_g": round(float(v[m]), 4),
+                    "peak_freq_hz": round(float(freqs[m]), 3),
+                    "peak_transmissibility": round(float(v[m] / inp[m]), 3),
+                    "curve_hz_g": _curve(freqs, v)})
+    if pts:
+        out["response_points"] = pts
     return out
 
 
