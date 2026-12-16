@@ -17,3 +17,7 @@ __pycache__/
 *_err.json
 *.stdout.txt
 FILE
+
+# Inventor のテスト部品と解析フォルダ（make_block.py で作り直せる）
+examples/inventor/*.ipt
+examples/inventor/*/

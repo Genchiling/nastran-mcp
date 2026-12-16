@@ -1,3 +1,4 @@
+pywin32
 mcp
 numpy<2.4          # pyNastran 1.4.1 は np.in1d を使う（2.4 で削除）
 scipy

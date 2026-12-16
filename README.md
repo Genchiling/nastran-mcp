@@ -2,8 +2,9 @@
 
 Inventor Nastran 2026 のソルバ（`Nastran.exe`）を MCP から動かすサーバ。
 
-- Inventor は起動不要
+- デッキを解くだけなら Inventor は起動不要
   - Nastran.exe 単体でライセンスが通る（ADLM）
+- Inventor 側の解析設定（材料・メッシュ・拘束・荷重）も自動化できる
 - 結果は OP2 で出して pyNastran で読む
 
 ## 動作環境
@@ -19,6 +20,7 @@ Inventor Nastran 2026 のソルバ（`Nastran.exe`）を MCP から動かすサ�
 - Python
   - 3.14.4 で確認
 - Python パッケージ
+  - pywin32（Inventor の COM 操作）
   - mcp 2.x（1.x でも動くようにしてある）
   - pyNastran 1.4.1
   - numpy 2.3 系
@@ -52,6 +54,52 @@ Inventor Nastran 2026 のソルバ（`Nastran.exe`）を MCP から動かすサ�
   - SPC 反力の合計
 - `query_results(op2_path, table, ids=[...])`
   - 指定した節点・要素の値
+
+## Inventor 側の自動化
+
+- `inventor_list_faces(part_path)`
+  - 部品を開き、面ごとの Nastran 面 ID・面積・面上の点・法線・範囲を返す（mm）
+  - 面 ID はメッシュを一度切るまで割り当てられないので、初回は既定設定でメッシュを切る
+- `inventor_static_analysis(part_path, material, mesh_size_mm, constraints, loads, ...)`
+  - 解析 1（線形静解析）に、材料・要素特性（ソリッド）・メッシュ・拘束・荷重を設定して解く
+  - 既存の材料・要素特性・拘束・荷重は消して作り直す
+  - 面は「面上の点（mm）」か面 ID で指定する
+  - 荷重は力（面全体に合計 N）と圧力（MPa、正で面を押す）
+  - `op2=True` で Inventor が書いたデッキを `FEA\mcp\` に複製し、OP2 付きで解き直して要約する
+    - 結果は mm・N・MPa に換算する（Inventor のデッキは cm・dyn 系）
+
+### 仕組み
+
+- Inventor Nastran の自動化 API は `NINIlogic.InCadAddin.Run("<Load .../>")` 形式
+  - Inventor のプロセス内でしか動かない
+- そのため VB の iLogic ルールを生成し、iLogic の `RunExternalRule` で実行する
+  - 実装は `inventor_bridge.py`
+  - 実行中だけ iLogic の「アドイン DLL フォルダ」を Nastran の `In-CAD\System` に切り替え、終わったら戻す
+- `RunAnalysis` は解析の終了を待たずに戻る
+  - `InCAD\FEA\*.LOG` の `EXECUTION TERMINATED` を見て完了を判定する
+
+### 初回の準備
+
+- 生成したルールは `%LOCALAPPDATA%\nastran_mcp\rules` に置く
+  - 置き場所は環境変数 `NASTRAN_MCP_RULE_DIR` で変えられる
+- このフォルダを iLogic で信頼しないと、毎回セキュリティ警告で止まる
+  - 初回の警告で「ルールを実行」を押す
+  - 続く画面で「このフォルダ内のすべての外部ルールは安全であると仮定」を選ぶ
+
+### 制限
+
+- 部品（.ipt）だけに対応。アセンブリは未対応
+- 解析の種類は解析 1（線形静解析）だけ
+- 荷重・拘束の対象は面だけ
+  - エッジ・頂点、重力・モーメントなどは未対応
+- 部品は保存しない
+  - Inventor Nastran の設定を残すなら Inventor で保存する
+- `<ResultMaxDisplacement/>` は呼ぶとアドイン内部で例外になるので使わない
+- 2026 版の iLogic コマンド書式は Autodesk ヘルプによる
+  - [iLogic Command Reference](https://help.autodesk.com/view/NINCAD/2026/ENU/?guid=GUID-8DAC709F-E247-464F-A625-37E685949F1F)
+  - ヘルプと違う点
+    - 要素特性の座標系は `CoodinateSystemID`（ヘルプの例の綴り）でないと不定値になる
+    - 材料は `YoungsModulusTableID="0"` などを付けないと、未定義のテーブルを参照する
 
 ## セットアップ
 
@@ -95,6 +143,17 @@ claude mcp add --scope user inventor-nastran -- C:\Github\nastran_mcp\.venv\Scri
 - ソルバの場所は環境変数 `NASTRAN_DIR` で変えられる
 
 ## 確認済み（examples）
+
+- `inventor\make_block.py` で Inventor にブロックを作る
+  - Al、100×20×10 mm
+  - 解析の手順
+    - 端面を固定し、先端面に −Z 方向 100 N をかける
+    - 要素サイズ 3 mm、2 次 4 面体要素
+  - 結果
+    - 最大変位 0.288 mm（梁理論 0.290 mm）
+    - 反力の合計 99.97 N
+  - 上面に圧力 0.01 MPa を足した場合
+    - 最大変位 0.310 mm（理論 0.312 mm）
 
 - `make_plate.py` で片持ち板を作る
   - Al、100×20×1 mm、CQUAD4

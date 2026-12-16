@@ -270,7 +270,45 @@ def _read_op2(path: str):
     model = OP2(debug=None, mode="autodesk")   # Autodesk OP2 は終端の書式が MSC/NX と違う
     model.stop_on_unclosed_file = False
     model.read_op2(str(p), build_dataframe=False)
+    model.units_note = "デッキの単位のまま"
+    if _deck_units(p) == "CM":
+        _cgs_to_mm(model)
+        model.units_note = "Inventor の cm-dyn 系から mm・N・MPa に換算済み"
     return model
+
+
+def _deck_units(op2: Path) -> str | None:
+    """同名デッキの PARAM,UNITS（Inventor が出すデッキは CM = cm・g・s・dyn）。"""
+    for ext in (".nas", ".NAS", ".bdf", ".dat"):
+        d = op2.with_suffix(ext)
+        if d.exists():
+            with open(d, errors="replace") as f:
+                for _, line in zip(range(400), f):
+                    m = re.match(r"PARAM\s*,\s*UNITS\s*,\s*(\w+)", line.strip(), re.I)
+                    if m:
+                        return m.group(1).upper()
+            return None
+    return None
+
+
+def _cgs_to_mm(model):
+    """cm → mm、dyn → N、dyn/cm² → MPa、dyn·cm → N·mm にその場で換算する。"""
+    for sc, obj in getattr(model, "displacements", {}).items():
+        obj.data[:, :, :3] *= 10.0
+    for sc, obj in getattr(model, "spc_forces", {}).items():
+        obj.data[:, :, :3] *= 1e-5
+        obj.data[:, :, 3:] *= 1e-4
+    for name in model.get_table_types():
+        if not name.startswith("stress."):
+            continue
+        for sc, obj in (model.get_result(name) or {}).items():
+            if not hasattr(obj, "data"):
+                continue
+            for j, h in enumerate(_headers(obj)):
+                hl = h.lower()
+                if hl in ("angle",):
+                    continue
+                obj.data[:, :, j] *= 10.0 if hl.startswith("fiber") else 1e-7
 
 
 def _results(op2) -> dict[str, dict]:
@@ -305,7 +343,8 @@ async def results_summary(op2_path: str, top_n: int = 3) -> dict:
     要素種別ごとの最大 von Mises（要素）、固有振動数、SPC 反力合計。"""
     op2 = await asyncio.to_thread(_read_op2, op2_path)
     res = _results(op2)
-    summary: dict[str, Any] = {"tables": {k: [str(s) for s in v] for k, v in res.items()}}
+    summary: dict[str, Any] = {"units": op2.units_note,
+                               "tables": {k: [str(s) for s in v] for k, v in res.items()}}
 
     disp = {}
     for sc, obj in res.get("displacements", {}).items():
@@ -392,6 +431,53 @@ async def query_results(op2_path: str, table: str, subcase: str | None = None,
     return {"subcase": str(key), "step": _time_label(obj, step if step >= 0 else obj.data.shape[0] + step),
             "n_steps": int(obj.data.shape[0]), "headers": ["id"] + _headers(obj),
             "rows": rows[:max_rows], "truncated": len(rows) > max_rows}
+
+
+# ---------------------------------------------------------------- Inventor
+@mcp.tool()
+async def inventor_list_faces(part_path: str) -> list[dict]:
+    """Inventor で部品(.ipt)を開き、面ごとの Nastran GeometryID・面積・面上の点・法線・範囲を返す（mm）。
+    初回は Inventor Nastran 環境に入り、既定設定でメッシュを切る（面 ID の割り当てに必要）。"""
+    import inventor_bridge as ib
+
+    def work():
+        return ib.list_faces(ib.open_doc(part_path))
+    return await asyncio.to_thread(work)
+
+
+@mcp.tool()
+async def inventor_static_analysis(part_path: str, material: dict, mesh_size_mm: float,
+                                   constraints: list[dict], loads: list[dict], parabolic: bool = True,
+                                   op2: bool = True, timeout_s: float = 1800) -> dict:
+    """Inventor Nastran で部品(.ipt)の線形静解析を設定して解く（解析 1 を使う）。
+    既存の材料・要素特性・拘束・荷重は消して作り直す。単位は mm・N・MPa。
+
+    - material: {"name", "E_MPa", "nu", "density_kg_m3", "yield_MPa", "tensile_MPa",
+                 "alpha_per_K", "k_W_mK", "cp_J_kgK"}（E_MPa 以外は省略可）
+    - constraints: [{"name", "points_mm": [[x,y,z]...] または "face_ids": [...], "dofs": "123456"}]
+      dofs は固定する自由度（1-3 並進、4-6 回転）
+    - loads: [{"name", "type": "force", "points_mm"/"face_ids", "fx", "fy", "fz"}]（面全体に合計 N）
+             [{"name", "type": "pressure", "points_mm"/"face_ids", "pressure_MPa"}]（正で面を押す）
+    - points_mm は面上の点（Inventor のモデル座標）。面 ID は inventor_list_faces で確認できる
+    - op2=True: Inventor が書いたデッキを複製して OP2 付きで解き直し、結果を要約する
+    """
+    import shutil
+    import inventor_bridge as ib
+
+    res = await asyncio.to_thread(ib.static_analysis, part_path, material, mesh_size_mm,
+                                  constraints, loads, parabolic, True, timeout_s)
+    if op2 and res.get("status") == "normal":
+        deck = Path(res["deck"])
+        work = deck.parent / "mcp"
+        work.mkdir(exist_ok=True)
+        copy = work / deck.name
+        shutil.copy2(deck, copy)
+        rep = await run_deck(str(copy), wait_seconds=timeout_s)
+        res["op2_run"] = {k: rep.get(k) for k in ("terminated", "fatal_errors", "fatal_messages")}
+        if rep.get("terminated") == "NORMALLY":
+            res["op2"] = str(copy.with_suffix(".OP2"))
+            res["results"] = await results_summary(res["op2"])
+    return res
 
 
 if __name__ == "__main__":
