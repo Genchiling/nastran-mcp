@@ -68,6 +68,22 @@ Inventor Nastran 2026 のソルバ（`Nastran.exe`）を MCP から動かすサ�
   - `op2=True` で Inventor が書いたデッキを `FEA\mcp\` に複製し、OP2 付きで解き直して要約する
     - 結果は mm・N・MPa に換算する（Inventor のデッキは cm・dyn 系）
 
+## 動的解析
+
+- 共通の流れ
+  - `inventor_prepare_model(part_path, material, mesh_size_mm, constraints)` で Inventor にモデルを作らせる
+    - 材料・メッシュ・拘束だけを設定し、静解析デッキ（.nas）を書き出させる
+    - 拘束した面が加振の基礎になる
+  - 返ってきたデッキを、下の各ツールが動的解析用に書き換えて Nastran.exe で解く
+    - 書き換えたデッキは `FEA\mcp\` に置く
+  - 手で書いたデッキでも使える（拘束は SPC1 の set 1）
+- `modal_analysis(deck_path, n_modes, f_max_hz)`
+  - 固有値解析（SOL 103）
+  - 固有振動数と、モードごとに主に動く方向（並進成分の割合）を返す
+  - 有効質量は、この版の Nastran では出力させる方法が見つからず未対応
+- Inventor の API では動的解析の入力（加振・PSD・減衰）を指定できない
+  - そのため Inventor にはメッシュと拘束だけを任せている
+
 ### 仕組み
 
 - Inventor Nastran の自動化 API は `NINIlogic.InCadAddin.Run("<Load .../>")` 形式
@@ -95,6 +111,11 @@ Inventor Nastran 2026 のソルバ（`Nastran.exe`）を MCP から動かすサ�
 - 部品は保存しない
   - Inventor Nastran の設定を残すなら Inventor で保存する
 - `<ResultMaxDisplacement/>` は呼ぶとアドイン内部で例外になるので使わない
+- 警告があると「解析が完了しました」ダイアログが出て自動処理が止まる
+  - 実行中だけ次のレジストリ値を 0 にし、終わったら戻している
+  - `HKCU\Software\Autodesk\Autodesk Inventor Nastran 2026\NEiCAD\Solution Settings\PromptForSolutionComplete`
+- `<NewAnalysis/>` で作った解析は有効な解析になるが、中身が空のため実行しても何も出ない
+  - 設定の前に解析 2〜5 を削除し、解析 1 を使う
 - 2026 版の iLogic コマンド書式は Autodesk ヘルプによる
   - [iLogic Command Reference](https://help.autodesk.com/view/NINCAD/2026/ENU/?guid=GUID-8DAC709F-E247-464F-A625-37E685949F1F)
   - ヘルプと違う点

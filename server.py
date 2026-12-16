@@ -480,5 +480,57 @@ async def inventor_static_analysis(part_path: str, material: dict, mesh_size_mm:
     return res
 
 
+# ---------------------------------------------------------------- dynamics
+def _work_path(deck_path: str, suffix: str) -> Path:
+    d = Path(deck_path).resolve()
+    w = d.parent / "mcp"
+    w.mkdir(exist_ok=True)
+    return w / f"{d.stem}_{suffix}.nas"
+
+
+@mcp.tool()
+async def inventor_prepare_model(part_path: str, material: dict, mesh_size_mm: float,
+                                 constraints: list[dict], parabolic: bool = True) -> dict:
+    """動的解析用のモデルを Inventor Nastran で作り、デッキ（.nas）のパスを返す。
+    材料・メッシュ・拘束を設定する（拘束した面が加振の基礎になる）。引数は inventor_static_analysis と同じ。
+    返る deck を modal_analysis / sine_vibration などに渡す。"""
+    import inventor_bridge as ib
+    res = await asyncio.to_thread(ib.prepare_model, part_path, material, mesh_size_mm, constraints, parabolic)
+    return {k: res.get(k) for k in ("part", "deck", "status", "faces", "fatal")}
+
+
+def _mode_directions(op2) -> list[dict]:
+    out = []
+    for sc, obj in getattr(op2, "eigenvectors", {}).items():
+        for i in range(obj.data.shape[0]):
+            t = obj.data[i, :, :3]
+            e = (t ** 2).sum(axis=0)
+            share = e / e.sum() if e.sum() > 0 else e
+            out.append({"mode": i + 1, "dominant": "XYZ"[int(np.argmax(share))],
+                        "share_xyz": [round(float(x), 3) for x in share]})
+        break
+    return out
+
+
+@mcp.tool()
+async def modal_analysis(deck_path: str, n_modes: int | None = 10, f_max_hz: float | None = None) -> dict:
+    """固有値解析（SOL 103）。deck_path は静解析デッキ（Inventor の出力や inventor_prepare_model の deck）。
+    拘束（SPC 1）はそのまま使う。固有振動数と、モードごとに主に動く方向（並進の割合）を返す。"""
+    import dynamics as dy
+    dst = _work_path(deck_path, "modal")
+    dy.write_modal(deck_path, dst, n_modes, f_max_hz)
+    rep = await run_deck(str(dst), wait_seconds=3600)
+    out = {"deck": str(dst), "terminated": rep.get("terminated"), "fatal_messages": rep.get("fatal_messages")}
+    if rep.get("terminated") != "NORMALLY":
+        return out
+    op2 = await asyncio.to_thread(_read_op2, str(dst.with_suffix(".OP2")))
+    summ = await results_summary(str(dst.with_suffix(".OP2")))
+    freqs = next(iter(summ.get("frequencies_hz", {}).values()), [])
+    dirs = _mode_directions(op2)
+    out["modes"] = [{"mode": i + 1, "freq_hz": f, **({k: v for k, v in dirs[i].items() if k != "mode"}
+                                                     if i < len(dirs) else {})} for i, f in enumerate(freqs)]
+    return out
+
+
 if __name__ == "__main__":
     mcp.run()

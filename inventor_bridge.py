@@ -317,6 +317,33 @@ def run_commands(doc, cmds: list[str]) -> list[int]:
     return [rc.get(i, None) for i in range(len(cmds))]
 
 
+# ------------------------------------------------------------------ prompts
+PROMPT_KEY = r"Software\Autodesk\Autodesk Inventor Nastran 2026\NEiCAD\Solution Settings"
+
+
+class quiet_solution_prompt:
+    """自動実行中だけ「解析が完了しました」ダイアログ（警告があると出る）を止める。終わったら元に戻す。"""
+
+    def __enter__(self):
+        import winreg
+        self.old = None
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, PROMPT_KEY, 0,
+                                winreg.KEY_READ | winreg.KEY_SET_VALUE) as k:
+                self.old = winreg.QueryValueEx(k, "PromptForSolutionComplete")
+                winreg.SetValueEx(k, "PromptForSolutionComplete", 0, self.old[1], 0)
+        except OSError:
+            self.old = None
+        return self
+
+    def __exit__(self, *exc):
+        import winreg
+        if self.old is not None:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, PROMPT_KEY, 0, winreg.KEY_SET_VALUE) as k:
+                winreg.SetValueEx(k, "PromptForSolutionComplete", 0, self.old[1], self.old[0])
+        return False
+
+
 # ------------------------------------------------------------------ workflow
 MAX_ITEMS = 20      # 作り直す前に消す荷重・拘束の ID 範囲
 
@@ -349,7 +376,8 @@ def static_analysis(part_path: str, material: dict, mesh_size_mm: float, constra
     """
     doc = open_doc(part_path)
     # 1) 既存の荷重・拘束・要素特性・材料を消して作り直す（無い ID の削除はエラーコードが返るだけ）
-    cmds = [f'<DeleteLoad ID="{i}"/>' for i in range(1, MAX_ITEMS + 1)]
+    cmds = [f'<DeleteAnalysis ID="{i}"/>' for i in range(2, 6)]     # 解析 1 だけにして有効にする
+    cmds += [f'<DeleteLoad ID="{i}"/>' for i in range(1, MAX_ITEMS + 1)]
     cmds += [f'<DeleteConstraint ID="{i}"/>' for i in range(1, MAX_ITEMS + 1)]
     cmds += ['<DeleteIdealization ID="1"/>'] + [f'<DeleteMaterial ID="{i}"/>' for i in range(1, 11)]
     cmds += [material_cmd(10, material), solid_idealization_cmd(1, 10, material.get("name", "Solid")),
@@ -394,14 +422,16 @@ def static_analysis(part_path: str, material: dict, mesh_size_mm: float, constra
     t_start = time.time()
     if solve:
         cmds.append("<RunAnalysis/>")
-    rc = run_commands(doc, cmds)
-    if any(r != 0 for r in rc):
-        raise RuntimeError(f"拘束・荷重・実行コマンドに失敗: 戻り値 {rc}")
-    result = {"part": str(Path(part_path).resolve()), "fea_dir": str(fea_dir(part_path)),
-              "faces": {it.get("name"): [g for g, _ in ids] for it, ids in zip(items, resolved)}}
-    if not solve:
-        return result
-    log = _wait_solution(fea_dir(part_path), t_start - 1, timeout_s)
+    with quiet_solution_prompt():
+        rc = run_commands(doc, cmds)
+        if any(r != 0 for r in rc):
+            raise RuntimeError(f"拘束・荷重・実行コマンドに失敗: 戻り値 {rc}")
+        result = {"part": str(Path(part_path).resolve()), "fea_dir": str(fea_dir(part_path)),
+                  "faces": {it.get("name"): [g for g, _ in ids] for it, ids in zip(items, resolved)}}
+        if not solve:
+            return result
+        log = _wait_solution(fea_dir(part_path), t_start - 1, timeout_s)
+        time.sleep(3)          # 完了処理（結果の読み込み）が終わってから設定を戻す
     if log is None:
         result["status"] = "timeout"
         return result
@@ -414,3 +444,16 @@ def static_analysis(part_path: str, material: dict, mesh_size_mm: float, constra
         result["rsf_summary_cgs"] = [l.strip() for l in rsf.read_text(errors="replace").splitlines()
                              if "MAXIMUM" in l and ("DISPLACEMENT" in l or "VON MISES" in l)]
     return result
+
+
+def prepare_model(part_path: str, material: dict, mesh_size_mm: float, constraints: list[dict],
+                  parabolic: bool = True, timeout_s: float = 1800) -> dict:
+    """材料・メッシュ・拘束だけを設定し、Inventor にデッキ（静解析）を書き出させる。
+    動的解析はこのデッキを書き換えて解く。荷重が無いと解析が通らないので、
+    最初の拘束面にごく小さい力（1e-9 N）を置く（拘束面なので結果に影響しない）。"""
+    if not constraints:
+        raise ValueError("拘束（基礎）が必要")
+    c0 = constraints[0]
+    dummy = {"name": "dummy", "type": "force", "fz": 1e-9,
+             **({"points_mm": c0["points_mm"][:1]} if c0.get("points_mm") else {"face_ids": c0["face_ids"][:1]})}
+    return static_analysis(part_path, material, mesh_size_mm, constraints, [dummy], parabolic, True, timeout_s)
