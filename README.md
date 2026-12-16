@@ -170,6 +170,47 @@ Inventor Nastran 2026 のソルバ（`Nastran.exe`）を MCP から動かすサ�
     - 要素特性の座標系は `CoodinateSystemID`（ヘルプの例の綴り）でないと不定値になる
     - 材料は `YoungsModulusTableID="0"` などを付けないと、未定義のテーブルを参照する
 
+## 熱伝導解析
+
+- 流れは動的解析と同じ
+  - Inventor（`inventor_prepare_model`）か手書きの静解析デッキを、熱伝導用に書き換えて解く
+  - 構造の拘束は使わない
+- `heat_steady(deck_path, conductivity_w_mk, boundary_conditions, response_points_mm)`
+  - 定常熱伝導
+  - 放射が無ければ線形（LINEAR STEADY STATE HEAT TRANSFER）、あれば非線形（SOL 153）で解く
+- 入力は SI と ℃
+  - デッキの単位（Inventor は cm・g・s）への換算はツールが行う
+  - 密度はデッキの MAT1 のものを使う
+- 境界条件（`boundary_conditions` の要素）
+  - `temperature`：温度固定（TEMPBC）
+  - `heat_flux`：熱流束 W/m²（QBDY1）
+  - `heat_load`：面全体への熱量 W（面積で割って熱流束にする）
+  - `convection`：対流（CONV・PCONV、熱伝達率は MAT4 の H）
+  - `radiation`：周囲への放射（RADBC・RADM、PARAM SIGMA・TABS）
+  - `heat_generation`：全体の発熱 W または W/m³（QVOL）
+- 面の選び方
+  - 面は「面上の点（mm）」で指定する
+  - 点に最も近い境界の要素面から、折れ角 `feature_angle_deg`（既定 45°）未満でつながる範囲を選ぶ
+    - 平面・円筒面はひとまとまりになる
+    - 接線でつながるフィレットは同じ面になる
+  - 返り値の `area_mm2` で、選べた面積を確認する
+- 返すもの
+  - 境界条件ごとの面積と熱量
+  - 最高・最低温度（節点と位置）、最大熱流束
+  - 熱収支（温度固定面の出入りは残りから求める）
+  - 指定点の温度
+- 制限
+  - 熱伝導率は温度によらず一定、等方性のみ
+  - 面どうしの放射（キャビティ、形態係数の計算）は未対応
+    - 周囲への放射だけ扱う
+  - シェルのモデルでは、面＝板の面になる
+    - 端の辺を選べないので、辺の温度固定はできない
+- 書式で注意した点
+  - CHBDYG の RADMID は欄 7（MSC と同じ）
+    - リファレンスの表の並びどおりに欄 6 に置くと、放射が効かずに発散する
+  - SOL 名は `LINEAR STEADY STATE HEAT TRANSFER`
+    - リファレンスにある `STEADY STATE HEAT TRANSFER` は認識されない
+
 ## セットアップ
 
 ```powershell
@@ -246,6 +287,14 @@ claude mcp add --scope user inventor-nastran -- C:\Github\nastran_mcp\.venv\Scri
       - 先端変位 0.00578 mm（1 次の理論 0.00580 mm）
     - 100 Hz 10 g → 2000 Hz 100 g → 10 kHz 100 g、ζ = 0.05 の場合
       - 先端 115.7 g（両対数補間での理論 115.1 g）
+
+- 同じブロックで定常熱伝導（k = 167 W/(m·K)、端面 x = 0 を 20 ℃ に固定）
+  - 先端面に 1000 W/m²
+    - 先端 20.5988 ℃（理論 20.599 ℃）
+  - 先端面で対流 h = 500 W/(m²·K)・周囲 100 ℃、全体に 2 W の発熱
+    - 先端 40.737 ℃（1 次元の理論解 40.737 ℃）
+  - 先端面で放射 ε = 0.8・周囲 500 ℃
+    - 先端 29.478 ℃（理論 29.478 ℃）
 
 - `make_plate.py` で片持ち板を作る
   - Al、100×20×1 mm、CQUAD4

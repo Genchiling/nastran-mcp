@@ -1,0 +1,308 @@
+"""静解析デッキ（Inventor の出力など）を熱伝導解析のデッキに書き換える。
+
+- メッシュ・材料（MAT1 の密度）はそのまま使い、熱伝導率などは MAT4 を同じ MID で足す
+- 面は「面上の点」で選ぶ。境界の要素面のうち点に最も近いものから、折れ角が feature_angle 未満で
+  つながる範囲を広げる（Inventor の B-rep 面とほぼ一致する。接線連続のフィレットはつながる）
+- 境界条件
+  - temperature: 温度固定（TEMPBC STAT、SPC で選ぶ）
+  - heat_flux / heat_load: 面への熱流束（QBDY1、CHBDYG）。heat_load は面全体の W を面積で割る
+  - convection: 対流（CONV＋PCONV＋MAT4 の H、周囲温度は温度固定の補助節点）
+  - radiation: 放射（RADBC＋RADM、PARAM SIGMA・TABS）。非線形になるので SOL 153 で解く
+  - heat_generation: 全体の発熱（QVOL、W を体積で割る）
+- 入力は SI（W、W/m²、W/(m·K)、J/(kg·K)、℃）。デッキ単位への換算は _units
+"""
+from __future__ import annotations
+
+import math
+from collections import defaultdict
+from pathlib import Path
+
+import numpy as np
+
+import dynamics as dy
+
+SIGMA_SI = 5.670374419e-8
+TABS = 273.15
+IDS = {"tempbc": 9101, "load": 9102, "nlparm": 9103, "tstep": 9104, "tinit": 9105,
+       "dload": 9106, "pconv": 9200, "radm": 9300, "hmat": 9400}
+
+# 要素の隅節点数と、中間節点の並び（辺）
+SOLIDS = {
+    "CTETRA": (4, [(0, 1), (1, 2), (2, 0), (0, 3), (1, 3), (2, 3)],
+               [(0, 1, 2), (0, 1, 3), (1, 2, 3), (0, 2, 3)]),
+    "CPENTA": (6, [(0, 1), (1, 2), (2, 0), (0, 3), (1, 4), (2, 5), (3, 4), (4, 5), (5, 3)],
+               [(0, 1, 2), (3, 4, 5), (0, 1, 4, 3), (1, 2, 5, 4), (2, 0, 3, 5)]),
+    "CHEXA": (8, [(0, 1), (1, 2), (2, 3), (3, 0), (0, 4), (1, 5), (2, 6), (3, 7), (4, 5), (5, 6), (6, 7), (7, 4)],
+              [(0, 1, 2, 3), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)]),
+}
+SHELLS = {"CTRIA3": 3, "CTRIA6": 3, "CQUAD4": 4, "CQUAD8": 4, "CTRIAR": 3, "CQUADR": 4}
+
+
+def _units(units: str) -> dict:
+    """SI → デッキ単位の倍率。E: エネルギー[J]、L: 長さ[m]、M: 質量[kg]（時間は s）。"""
+    E, L, M = {"CM": (1e-7, 1e-2, 1e-3), "MM": (1e-3, 1e-3, 1e3)}.get(units, (1.0, 1.0, 1.0))
+    return {"k": L / E, "flux": L * L / E, "qvol": L ** 3 / E, "power": 1 / E, "cp": M / E,
+            "sigma": SIGMA_SI * L * L / E, "length_mm": L * 1e3}
+
+
+# ------------------------------------------------------------------ mesh
+class Mesh:
+    def __init__(self, cards):
+        self.cards = cards
+        self.units = dy.deck_units(cards)
+        self.xyz = dy.grid_coords(cards)
+        self.elems: list[tuple[int, str, list[int], int]] = []   # (eid, type, nodes, pid)
+        for c in cards:
+            name = dy._card_name(c[0])
+            if name in SOLIDS or name in SHELLS:
+                f = [x for x in dy._fields(c)]
+                ids = [int(x) for x in f[3:] if x.strip()]
+                self.elems.append((int(f[1]), name, ids, int(f[2])))
+        self._faces = None
+
+    def max_eid(self) -> int:
+        return dy._max_id(self.cards, set(SOLIDS) | set(SHELLS) | {"CBAR", "CBEAM", "CROD", "CONM2", "RBE2",
+                                                                    "RBE3", "CELAS1", "CELAS2", "CBUSH", "CHBDYG"})
+
+    def max_grid(self) -> int:
+        return max(self.xyz)
+
+    def boundary_faces(self) -> list[dict]:
+        """境界の要素面: {"nodes": [隅..., 中間...], "c": 重心(mm), "n": 法線, "a": 面積(mm²)}"""
+        if self._faces is not None:
+            return self._faces
+        L = _units(self.units)["length_mm"]
+        count: dict[frozenset, list] = defaultdict(list)
+        cen: dict[frozenset, np.ndarray] = {}
+        for eid, name, nodes, _ in self.elems:
+            if name in SHELLS:
+                nc = SHELLS[name]
+                count[("S", eid)].append(nodes[:nc] + nodes[nc:2 * nc])
+                continue
+            nc, edges, faces = SOLIDS[name]
+            corner = nodes[:nc]
+            mid = {}
+            if len(nodes) >= nc + len(edges):
+                for (a, b), m in zip(edges, nodes[nc:nc + len(edges)]):
+                    mid[frozenset((a, b))] = m
+            for fc in faces:
+                cn = [corner[i] for i in fc]
+                mids = [mid[frozenset((fc[i], fc[(i + 1) % len(fc)]))] for i in range(len(fc))] if mid else []
+                count[frozenset(cn)].append(cn + mids)
+                cen[frozenset(cn)] = np.mean([self.xyz[g] for g in corner], axis=0) * L
+        out = []
+        for key, lst in count.items():
+            if len(lst) != 1:
+                continue
+            nodes = lst[0]
+            nc = 4 if len(nodes) in (4, 8) else 3
+            p = np.array([self.xyz[g] for g in nodes[:nc]]) * L
+            if nc == 3:
+                n = np.cross(p[1] - p[0], p[2] - p[0])
+            else:
+                n = np.cross(p[2] - p[0], p[3] - p[1])
+            a = float(np.linalg.norm(n)) / 2
+            if key in cen and np.dot(n, p.mean(axis=0) - cen[key]) < 0:   # ソリッドは外向きにそろえる
+                n = -n
+            out.append({"nodes": nodes, "c": p.mean(axis=0), "n": n / (2 * a) if a else n, "a": a})
+        self._faces = out
+        return out
+
+    def select_faces(self, point_mm, feature_angle: float = 45.0) -> list[int]:
+        """点に最も近い境界要素面から、折れ角 feature_angle 未満でつながる範囲（インデックス）。"""
+        faces = self.boundary_faces()
+        C = np.array([f["c"] for f in faces])
+        start = int(np.argmin(((C - np.asarray(point_mm, float)) ** 2).sum(axis=1)))
+        edge_map: dict[frozenset, list[int]] = defaultdict(list)
+        for i, f in enumerate(faces):
+            nc = 4 if len(f["nodes"]) in (4, 8) else 3
+            cn = f["nodes"][:nc]
+            for k in range(nc):
+                edge_map[frozenset((cn[k], cn[(k + 1) % nc]))].append(i)
+        cos_lim = math.cos(math.radians(feature_angle))
+        seen = {start}
+        stack = [start]
+        while stack:
+            i = stack.pop()
+            f = faces[i]
+            nc = 4 if len(f["nodes"]) in (4, 8) else 3
+            cn = f["nodes"][:nc]
+            for k in range(nc):
+                for j in edge_map[frozenset((cn[k], cn[(k + 1) % nc]))]:
+                    if j in seen:
+                        continue
+                    # シェルは表裏の向きが揃わないことがあるので絶対値、ソリッドは向きを見る
+                    d = float(np.dot(f["n"], faces[j]["n"]))
+                    if (abs(d) if self.is_shell else d) >= cos_lim:
+                        seen.add(j)
+                        stack.append(j)
+        return sorted(seen)
+
+    @property
+    def is_shell(self) -> bool:
+        return any(name in SHELLS for _, name, _, _ in self.elems)
+
+    def volume_mm3(self) -> float:
+        """ソリッドは隅節点の四面体分割、シェルは面積×板厚（PSHELL の T）。"""
+        L = _units(self.units)["length_mm"]
+        thick = {}
+        for c in self.cards:
+            if dy._card_name(c[0]) == "PSHELL":
+                f = dy._fields(c)
+                thick[int(f[1])] = dy._num(f[3]) if f[3].strip() else 0.0
+        split = {"CTETRA": [(0, 1, 2, 3)],
+                 "CPENTA": [(0, 1, 2, 3), (1, 2, 3, 4), (2, 3, 4, 5)],
+                 "CHEXA": [(0, 1, 3, 4), (1, 2, 3, 6), (1, 4, 5, 6), (3, 4, 6, 7), (1, 3, 4, 6)]}
+        v = 0.0
+        for eid, name, nodes, pid in self.elems:
+            p = np.array([self.xyz[g] for g in nodes]) * L
+            if name in SHELLS:
+                nc = SHELLS[name]
+                q = p[:nc]
+                a = (np.linalg.norm(np.cross(q[1] - q[0], q[2] - q[0])) if nc == 3
+                     else np.linalg.norm(np.cross(q[2] - q[0], q[3] - q[1]))) / 2
+                v += a * thick.get(pid, 0.0) * L
+            else:
+                for t in split[name]:
+                    a, b, c_, d = (p[i] for i in t)
+                    v += abs(np.dot(b - a, np.cross(c_ - a, d - a))) / 6
+        return float(v)
+
+
+# ------------------------------------------------------------------ writer
+def write_heat(src, dst, conductivity: float, bcs: list[dict], specific_heat: float | None = None,
+               transient: dict | None = None, feature_angle: float = 45.0) -> dict:
+    """熱伝導解析のデッキを書く。transient=None なら定常。
+    transient: {"end_time_s", "dt_s", "initial_c", "output_every"}
+    戻り値: {"deck", "solution", "regions": [{bc, faces, area_mm2, ...}], "ambient_grids": {...}}"""
+    head, cards = dy.split_deck(src)
+    mesh = Mesh(cards)
+    u = _units(mesh.units)
+    eid = mesh.max_eid() + 1
+    gid = mesh.max_grid() + 1
+    extra: list[str] = []
+    regions = []
+    tempbc: dict[float, list[int]] = defaultdict(list)
+    loads = False
+    nonlinear = transient is not None
+    radm_id = IDS["radm"]
+    conv_id = IDS["pconv"]
+    ambient: dict[float, int] = {}
+
+    def amb_grid(t: float) -> int:
+        nonlocal gid
+        if t not in ambient:
+            ambient[t] = gid
+            extra.append(dy._card(["GRID", gid, None, 0.0, 0.0, 0.0]))
+            tempbc[t].append(gid)
+            gid += 1
+        return ambient[t]
+
+    faces_all = mesh.boundary_faces() if any(b.get("faces") for b in bcs) else []
+    for b in bcs:
+        kind = b["type"]
+        sel: list[int] = []
+        for p in b.get("faces", []):
+            sel += mesh.select_faces(p, b.get("feature_angle", feature_angle))
+        sel = sorted(set(sel))
+        area = sum(faces_all[i]["a"] for i in sel)
+        reg = {"type": kind, "n_faces": len(sel), "area_mm2": round(area, 4),
+               "_faces": [(faces_all[i]["nodes"], faces_all[i]["a"]) for i in sel]}   # 熱収支の計算用
+        if kind == "temperature":
+            nodes = sorted({g for i in sel for g in faces_all[i]["nodes"]})
+            tempbc[float(b["value_c"])] += nodes
+            reg["n_nodes"] = len(nodes)
+        elif kind == "heat_generation":
+            vol = mesh.volume_mm3()
+            q = (b["w"] / (vol * 1e-9)) if "w" in b else b["w_m3"]
+            ids = [e[0] for e in mesh.elems]
+            extra.append(dy._card(["QVOL", IDS["load"], q * u["qvol"], *ids]))
+            reg.update({"volume_mm3": round(vol, 3), "w_m3": q, "total_w": q * vol * 1e-9})
+            loads = True
+        else:
+            if not sel:
+                raise ValueError(f"{kind}: faces（面上の点 mm）が必要")
+            radmid = None
+            if kind == "radiation":
+                radmid = radm_id
+                extra.append(dy._card(["RADM", radm_id, float(b.get("absorptivity", b["emissivity"])),
+                                       float(b["emissivity"])]))
+                radm_id += 1
+                nonlinear = True
+            first = eid
+            for i in sel:
+                nd = faces_all[i]["nodes"]
+                typ = {3: "AREA3", 4: "AREA4", 6: "AREA6", 8: "AREA8"}[len(nd)]
+                extra.append(dy._card(["CHBDYG", eid, None, typ, None, None, radmid, None, None, *nd]))   # 欄 7 が RADMID（MSC と同じ）
+                eid += 1
+            hb = list(range(first, eid))
+            reg["chbdy"] = [first, eid - 1]
+            if kind in ("heat_flux", "heat_load"):
+                q = b["w_m2"] if kind == "heat_flux" else b["w"] / (area * 1e-6)
+                extra += [dy._card(["QBDY1", IDS["load"], q * u["flux"], h]) for h in hb]
+                reg.update({"w_m2": q, "total_w": q * area * 1e-6})
+                loads = True
+            elif kind == "convection":
+                ta = amb_grid(float(b["ambient_c"]))
+                extra.append(dy._card(["MAT4", IDS["hmat"] + conv_id - IDS["pconv"], 1.0, None, None,
+                                       float(b["h_w_m2k"]) * u["flux"]]))
+                extra.append(dy._card(["PCONV", conv_id, IDS["hmat"] + conv_id - IDS["pconv"]]))
+                extra += [dy._card(["CONV", h, conv_id, None, None, ta]) for h in hb]
+                conv_id += 1
+                reg.update({"h_w_m2k": b["h_w_m2k"], "ambient_c": b["ambient_c"]})
+            elif kind == "radiation":
+                ta = amb_grid(float(b["ambient_c"]))
+                extra += [dy._card(["RADBC", ta, float(b.get("view_factor", 1.0)), None, h]) for h in hb]
+                reg.update({"emissivity": b["emissivity"], "ambient_c": b["ambient_c"],
+                            "view_factor": b.get("view_factor", 1.0)})
+            else:
+                raise ValueError(f"未対応の境界条件: {kind}")
+        regions.append(reg)
+
+    if not tempbc and transient is None:
+        raise ValueError("定常解析には温度固定・対流・放射のどれかが要る（温度が決まらない）")
+    for t, nodes in tempbc.items():
+        nodes = sorted(set(nodes))
+        extra += [dy._card(["TEMPBC", IDS["tempbc"], "STAT", t, g]) for g in nodes]
+
+    # 熱伝導率・比熱（MAT1 と同じ MID に MAT4。密度は MAT1 のもの）
+    for c in cards:
+        if dy._card_name(c[0]) == "MAT1":
+            f = dy._fields(c)
+            rho = dy._num(f[5]) if len(f) > 5 and f[5].strip() else None
+            cp = specific_heat * u["cp"] if specific_heat else None
+            extra.append(dy._card(["MAT4", int(f[1]), conductivity * u["k"], cp, rho]))
+    if any(r["type"] == "radiation" for r in regions):
+        extra += [f"PARAM,SIGMA,{u['sigma']:.6E}", f"PARAM,TABS,{TABS}"]
+
+    case = ["TITLE = HEAT TRANSFER", "THERMAL(PLOT) = ALL", "FLUX(PLOT) = ALL", "SPCFORCES(PLOT) = ALL"]
+    if tempbc:
+        case.insert(1, f"SPC = {IDS['tempbc']}")
+    if transient is not None:
+        sol = "NONLINEAR TRANSIENT HEAT TRANSFER"
+        dt = float(transient["dt_s"])
+        n = max(1, int(round(float(transient["end_time_s"]) / dt)))
+        case += [f"TSTEPNL = {IDS['tstep']}", f"TEMPERATURE(INITIAL) = {IDS['tinit']}"]
+        extra += [dy._card(["TSTEPNL", IDS["tstep"], n, dt, int(transient.get("output_every", 1))]),
+                  dy._card(["TEMPD", IDS["tinit"], float(transient["initial_c"])])]
+        if loads:
+            case.append(f"DLOAD = {IDS['dload']}")
+            extra += [dy._card(["TLOAD1", IDS["dload"], IDS["load"], None, 0, IDS["dload"] + 1]),
+                      dy._table(IDS["dload"] + 1, "TABLED1",
+                                transient.get("load_profile") or [(0.0, 1.0), (1e9, 1.0)])]
+    elif nonlinear:
+        sol = "NONLINEAR STEADY STATE HEAT TRANSFER"
+        case.append(f"NLPARM = {IDS['nlparm']}")
+        extra.append(dy._card(["NLPARM", IDS["nlparm"]]))
+        if any(r["type"] == "radiation" for r in regions):
+            # 放射の反復の出発点（指定が無ければ周囲温度の平均）
+            t0 = np.mean([r["ambient_c"] for r in regions if "ambient_c" in r])
+            case.append(f"TEMPERATURE(INITIAL) = {IDS['tinit']}")
+            extra.append(dy._card(["TEMPD", IDS["tinit"], float(t0)]))
+    else:
+        sol = "LINEAR STEADY STATE HEAT TRANSFER"
+    if loads and transient is None:
+        case.insert(1, f"LOAD = {IDS['load']}")
+    dy._write(Path(dst), sol, case, cards, extra)
+    return {"deck": str(dst), "solution": sol, "regions": regions,
+            "ambient_grids": {str(t): g for t, g in ambient.items()}}

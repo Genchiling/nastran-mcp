@@ -807,5 +807,142 @@ async def response_spectrum(deck_path: str, direction: str, spectrum_g: list[lis
     return out
 
 
+# ---------------------------------------------------------------- heat
+HEAT_BC_DOC = """
+    - boundary_conditions: 境界条件のリスト。面は "faces": [[x, y, z], ...]（面上の点 mm）で選ぶ
+      - {"type": "temperature", "faces": [...], "value_c": 20}            温度固定
+      - {"type": "heat_flux", "faces": [...], "w_m2": 1000}               熱流束（正で流入）
+      - {"type": "heat_load", "faces": [...], "w": 2.0}                   面全体への熱量（面積で割る）
+      - {"type": "convection", "faces": [...], "h_w_m2k": 10, "ambient_c": 25}
+      - {"type": "radiation", "faces": [...], "emissivity": 0.8, "ambient_c": -270, "view_factor": 1.0}
+        （absorptivity も指定可。放射があると非線形で解く）
+      - {"type": "heat_generation", "w": 1.5}  または {"w_m3": ...}      全体の発熱
+      - 面は点に最も近い境界要素面から、折れ角 feature_angle_deg 未満でつながる範囲を選ぶ
+        （平面・円筒面はひとまとまり。接線でつながるフィレットは同じ面になる）。返り値の area_mm2 で確認する
+    - conductivity_w_mk: 熱伝導率 W/(m·K)。密度はデッキの MAT1 のもの"""
+
+
+def _heat_setup(deck_path: str, suffix: str, conductivity_w_mk, boundary_conditions, specific_heat_j_kgk,
+                transient, feature_angle_deg):
+    import thermal as th
+    dst = _work_path(deck_path, suffix)
+    info = th.write_heat(deck_path, dst, conductivity_w_mk, boundary_conditions, specific_heat_j_kgk,
+                         transient, feature_angle_deg)
+    return dst, info
+
+
+def _heat_results(dst: Path, info: dict, response_points_mm, steady: bool) -> dict:
+    """温度・熱流束・熱収支。"""
+    import dynamics as dy
+    import thermal as th
+    from pyNastran.op2.op2 import OP2
+    m = OP2(debug=None, mode="autodesk")
+    m.stop_on_unclosed_file = False
+    m.read_op2(str(dst.with_suffix(".OP2")), build_dataframe=False)
+    _, cards = dy.split_deck(dst)
+    mesh = th.Mesh(cards)
+    u = th._units(mesh.units)
+    L = u["length_mm"]
+    amb = set(info["ambient_grids"].values())
+    tobj = next(iter(m.temperatures.values()))
+    nids = tobj.node_gridtype[:, 0]
+    keep = np.array([n not in amb for n in nids])
+    times = np.asarray(getattr(tobj, "_times", [0.0]), float)
+    Tall = tobj.data[:, :, 0]
+    out: dict[str, Any] = {}
+
+    def loc(n):
+        return [round(v * L, 4) for v in mesh.xyz[int(n)]]
+
+    T = Tall[-1]
+    jmax = int(np.argmax(np.where(keep, T, -np.inf)))
+    jmin = int(np.argmin(np.where(keep, T, np.inf)))
+    out["max_temperature"] = {"c": round(float(T[jmax]), 4), "node": int(nids[jmax]), "node_mm": loc(nids[jmax])}
+    out["min_temperature"] = {"c": round(float(T[jmin]), 4), "node": int(nids[jmin]), "node_mm": loc(nids[jmin])}
+    if not steady:
+        out["max_temperature"]["note"] = "最終時刻の値"
+        out["min_temperature"]["note"] = "最終時刻の値"
+        Tk = np.where(keep[None, :], Tall, -np.inf)
+        i, j = np.unravel_index(int(np.argmax(Tk)), Tk.shape)
+        out["peak_temperature_over_time"] = {"c": round(float(Tall[i, j]), 4), "time_s": float(times[i]),
+                                             "node": int(nids[j]), "node_mm": loc(nids[j])}
+    try:   # 要素の熱流束（ソリッド）
+        best = None
+        for name in m.get_table_types():
+            if not name.startswith("thermal_load."):
+                continue
+            for obj in (m.get_result(name) or {}).values():
+                fl = np.linalg.norm(obj.data[-1, :, 3:6], axis=1) / u["flux"]
+                k = int(np.argmax(fl))
+                if best is None or fl[k] > best["w_m2"]:
+                    best = {"w_m2": round(float(fl[k]), 4), "element": int(np.ravel(obj.element)[k])}
+        if best:
+            out["max_heat_flux"] = best
+    except Exception:
+        pass
+
+    # 熱収支（W、正で流入）。対流・放射は面ごとの節点平均温度から計算
+    idx = {int(n): k for k, n in enumerate(nids)}
+    bal = []
+    total = 0.0
+    for r in info["regions"]:
+        faces = r.pop("_faces", [])
+        if r["type"] in ("heat_flux", "heat_load", "heat_generation"):
+            q = float(r["total_w"])
+        elif r["type"] == "convection":
+            q = -sum(r["h_w_m2k"] * a * 1e-6 * (np.mean([T[idx[g]] for g in nd]) - r["ambient_c"])
+                     for nd, a in faces)
+        elif r["type"] == "radiation":
+            eps, F, ta = r["emissivity"], r["view_factor"], r["ambient_c"] + th.TABS
+            q = -sum(eps * F * th.SIGMA_SI * a * 1e-6 * ((np.mean([T[idx[g]] for g in nd]) + th.TABS) ** 4 - ta ** 4)
+                     for nd, a in faces)
+        else:
+            continue
+        r["heat_w"] = round(float(q), 6)
+        total += q
+        bal.append(r)
+    if steady:
+        out["heat_balance_w"] = {"into_model_by_bc": round(float(total), 6),
+                                 "through_fixed_temperature": round(-float(total), 6),
+                                 "note": "正で流入。温度固定面の出入りは残りから求めた値"}
+    pts = []
+    for p, (nid, xyz) in zip(response_points_mm or [], dy.nearest_nodes(cards, response_points_mm or [])):
+        k = idx[nid]
+        d = {"point_mm": p, "node": nid, "node_mm": xyz, "c": round(float(T[k]), 4)}
+        if not steady:
+            d["curve_s_c"] = _curve(times, Tall[:, k])
+        pts.append(d)
+    if pts:
+        out["response_points"] = pts
+    return out
+
+
+async def heat_steady(deck_path: str, conductivity_w_mk: float, boundary_conditions: list[dict],
+                      response_points_mm: list[list[float]] | None = None,
+                      feature_angle_deg: float = 45.0) -> dict:
+    dst, info = _heat_setup(deck_path, "heat", conductivity_w_mk, boundary_conditions, None, None,
+                            feature_angle_deg)
+    rep = await run_deck(str(dst), wait_seconds=3600)
+    out: dict[str, Any] = {"deck": str(dst), "solution": info["solution"], "terminated": rep.get("terminated"),
+                           "fatal_messages": rep.get("fatal_messages")}
+    if rep.get("terminated") != "NORMALLY":
+        out["regions"] = [{k: v for k, v in r.items() if not k.startswith("_")} for r in info["regions"]]
+        return out
+    log = dst.with_suffix(".LOG").read_text(errors="replace")
+    if "E5074" in log or "E5078" in log:
+        out["warning"] = "非線形の反復が収束していない（E5074/E5078）。結果は信用できない"
+    res = await asyncio.to_thread(_heat_results, dst, info, response_points_mm, True)
+    out["regions"] = info["regions"]
+    out.update(res)
+    return out
+
+
+heat_steady.__doc__ = """定常熱伝導解析（放射が無ければ線形、あれば非線形 SOL 153）。温度は ℃。
+    deck_path は静解析デッキ（inventor_prepare_model の deck など。拘束は無視する）。""" + HEAT_BC_DOC + """
+    - 返り値: 境界条件ごとの選んだ面の面積・熱量、最高・最低温度（節点と位置）、最大熱流束、熱収支、指定点の温度
+    """
+mcp.tool()(heat_steady)
+
+
 if __name__ == "__main__":
     mcp.run()

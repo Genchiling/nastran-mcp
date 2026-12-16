@@ -107,6 +107,12 @@ def grid_coords(cards: list[list[str]]) -> dict[int, tuple[float, float, float]]
     return out
 
 
+def _num(x: str) -> float:
+    """Nastran の実数（1.0+3 のような指数表記を含む）。"""
+    x = x.strip()
+    return float(re.sub(r"(?<=[0-9.])([+-])(\d+)$", r"e\1\2", x)) if x else 0.0
+
+
 def nearest_nodes(cards, points_mm: list[list[float]]) -> list[tuple[int, list[float]]]:
     """点(mm) に最も近い節点（ID と座標 mm）。"""
     import numpy as np
