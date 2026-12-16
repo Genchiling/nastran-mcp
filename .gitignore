@@ -1,0 +1,19 @@
+.venv/
+__pycache__/
+*.pyc
+
+# Nastran の出力・一時ファイル
+*.OP2
+*.op2
+*.OUT
+*.LOG
+*.RSF
+*.FNO
+*.PCH
+*.STA
+*.TMP
+*.NDB
+*_adp.json
+*_err.json
+*.stdout.txt
+FILE

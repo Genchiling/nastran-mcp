@@ -1,0 +1,398 @@
+"""Inventor Nastran (Autodesk Nastran solver) MCP server.
+
+ソルバ Nastran.exe を直接呼び、.nas デッキを解いて OP2 を pyNastran で読む。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+try:
+    from mcp.server.mcpserver import MCPServer
+except ImportError:          # mcp 1.x
+    from mcp.server.fastmcp import FastMCP as MCPServer
+
+NASTRAN_DIR = Path(os.environ.get(
+    "NASTRAN_DIR", r"C:\Program Files\Autodesk\Inventor Nastran 2026\Nastran"))
+NASTRAN_EXE = NASTRAN_DIR / "Nastran.exe"
+NASTRAN_INI = NASTRAN_DIR / "Nastran.INI"
+
+mcp = MCPServer("inventor-nastran")
+
+
+# ---------------------------------------------------------------- jobs
+def _child_env() -> dict[str, str]:
+    """MCP クライアントは最小限の環境変数でサーバを起動することがある。
+    そのままだと Autodesk ライセンス確認が S1121 で落ちるので、Windows の標準変数を補う。"""
+    import platform
+    env = dict(os.environ)
+    up = {k.upper() for k in env}
+    drv = env.get("SYSTEMDRIVE", "C:")
+    sysroot = env.get("SYSTEMROOT", drv + "\\Windows")
+    defaults = {
+        "PROGRAMDATA": drv + "\\ProgramData",
+        "ALLUSERSPROFILE": drv + "\\ProgramData",
+        "PROGRAMFILES": drv + "\\Program Files",
+        "PROGRAMW6432": drv + "\\Program Files",
+        "PROGRAMFILES(X86)": drv + "\\Program Files (x86)",
+        "COMMONPROGRAMFILES": drv + "\\Program Files\\Common Files",
+        "COMMONPROGRAMW6432": drv + "\\Program Files\\Common Files",
+        "COMMONPROGRAMFILES(X86)": drv + "\\Program Files (x86)\\Common Files",
+        "PUBLIC": drv + "\\Users\\Public",
+        "WINDIR": sysroot,
+        "COMPUTERNAME": platform.node().upper(),
+        "USERDOMAIN": platform.node().upper(),
+        "OS": "Windows_NT",
+        "NUMBER_OF_PROCESSORS": str(os.cpu_count() or 1),
+    }
+    for k, v in defaults.items():
+        if k not in up:
+            env[k] = v
+    return env
+
+
+class Job:
+    def __init__(self, deck: Path, args: list[str]):
+        self.id = uuid.uuid4().hex[:8]
+        self.deck = deck
+        self.args = args
+        self.start = time.time()
+        self.end: float | None = None
+        self.stdout_path = deck.with_name(deck.stem + ".stdout.txt")
+        self._fh = open(self.stdout_path, "wb")
+        self.proc = subprocess.Popen(
+            args, cwd=deck.parent, stdout=self._fh, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL, env=_child_env(),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        threading.Thread(target=self._watch, daemon=True).start()
+
+    def _watch(self):
+        self.proc.wait()
+        self.end = time.time()
+        self._fh.close()
+
+    @property
+    def running(self) -> bool:
+        return self.proc.poll() is None
+
+
+JOBS: dict[str, Job] = {}
+
+
+def _tail(path: Path, n: int = 15) -> list[str]:
+    try:
+        lines = path.read_text(errors="replace").splitlines()
+    except OSError:
+        return []
+    # 進捗表示の "PERCENT COMPLETE" は捨てる
+    keep = [l.strip() for l in lines if l.strip() and "PERCENT COMPLETE" not in l]
+    return keep[-n:]
+
+
+def _job_report(job: Job) -> dict[str, Any]:
+    d = job.deck
+    rep: dict[str, Any] = {
+        "job_id": job.id, "deck": str(d), "running": job.running,
+        "elapsed_s": round((job.end or time.time()) - job.start, 1),
+    }
+    if job.running:
+        rep["progress_tail"] = _tail(job.stdout_path, 5)
+        return rep
+    rep["return_code"] = job.proc.returncode
+    stdout = job.stdout_path.read_text(errors="replace") if job.stdout_path.exists() else ""
+    m = re.search(r"EXECUTION TERMINATED ([A-Z ]+?)\s*$", stdout, re.M)
+    rep["terminated"] = m.group(1) if m else "UNKNOWN"   # NORMALLY / DUE ...
+    for key, pat in (("warnings", r"TOTAL WARNINGS\s*=\s*(\d+)"),
+                     ("fatal_errors", r"TOTAL FATAL ERRORS\s*=\s*(\d+)")):
+        m = re.search(pat, stdout)
+        rep[key] = int(m.group(1)) if m else None
+    lines = stdout.splitlines()
+    msgs = []
+    for i, l in enumerate(lines):
+        if re.search(r"FATAL ERROR \w+:", l):   # 次の非空行に詳細が出る
+            nxt = next((x.strip() for x in lines[i + 1:i + 4] if x.strip()), "")
+            msgs.append(f"{l.strip()} / {nxt}")
+    rep["fatal_messages"] = msgs[:20]
+    err = d.with_name(d.stem + "_err.json")
+    if err.exists():
+        try:
+            ej = json.loads(err.read_text(errors="replace"))
+            rep["err_json"] = {k: ej.get(k, {}).get("data", [])[:20]
+                               for k in ("errors", "warnings")}
+        except (ValueError, AttributeError):
+            pass
+    rsf = d.with_suffix(".RSF")
+    if rsf.exists():
+        rep["summary"] = [l.strip() for l in rsf.read_text(errors="replace").splitlines()
+                          if l.strip()]
+    rep["outputs"] = sorted(p.name for p in d.parent.glob(d.stem + ".*")
+                            if p.suffix.upper() in {".OP2", ".OUT", ".FNO", ".RSF", ".LOG", ".PCH"})
+    return rep
+
+
+async def _wait(job: Job, wait_s: float):
+    t0 = time.time()
+    while job.running and time.time() - t0 < wait_s:
+        await asyncio.sleep(0.5)
+
+
+@mcp.tool()
+def nastran_info() -> dict:
+    """ソルバの場所と既定 INI の主要設定を返す。"""
+    info: dict[str, Any] = {"exe": str(NASTRAN_EXE), "exists": NASTRAN_EXE.exists(),
+                            "ini": str(NASTRAN_INI)}
+    if NASTRAN_INI.exists():
+        want = {"NPROCESSORS", "RSLTFILETYPE", "FILESPEC", "LICENSEMANAGER", "RAM"}
+        for l in NASTRAN_INI.read_text(errors="replace").splitlines():
+            k = l.split("=", 1)[0].strip()
+            if k in want:
+                info[k] = l.split("=", 1)[1].strip()
+    return info
+
+
+@mcp.tool()
+async def run_deck(deck_path: str, wait_seconds: float = 600, op2: bool = True,
+             directives: list[str] | None = None) -> dict:
+    """Nastran デッキ (.nas/.bdf/.dat) を解く。
+
+    - 結果はデッキと同じフォルダに出る（.OUT/.RSF/.OP2/.FNO）。同名デッキの同時実行は不可。
+    - op2=True で RSLTFILETYPE=NASTRANBINARY を付け、OP2 を出す（FNO は出なくなる）。
+    - directives: INI 指令の上書き（例 ["NPROCESSORS=8"]）。
+    - wait_seconds 内に終わらなければ running=True と job_id を返す → job_status で待つ。
+    """
+    deck = Path(deck_path).resolve()
+    if not deck.exists():
+        raise FileNotFoundError(deck)
+    for j in JOBS.values():
+        if j.running and j.deck.parent == deck.parent and j.deck.stem.lower() == deck.stem.lower():
+            raise RuntimeError(f"同じデッキを実行中: job {j.id}")
+    args = [str(NASTRAN_EXE), deck.name]
+    if op2:
+        args.append("RSLTFILETYPE=NASTRANBINARY")
+    args += directives or []
+    job = Job(deck, args)
+    JOBS[job.id] = job
+    await _wait(job, wait_seconds)
+    return _job_report(job)
+
+
+@mcp.tool()
+async def job_status(job_id: str, wait_seconds: float = 0) -> dict:
+    """実行中ジョブの状態。wait_seconds だけ終了を待ってから返す。"""
+    job = JOBS[job_id]
+    await _wait(job, wait_seconds)
+    return _job_report(job)
+
+
+@mcp.tool()
+def list_jobs() -> list[dict]:
+    """このサーバで起動したジョブ一覧。"""
+    return [{"job_id": j.id, "deck": str(j.deck), "running": j.running,
+             "return_code": j.proc.poll()} for j in JOBS.values()]
+
+
+@mcp.tool()
+def cancel_job(job_id: str) -> dict:
+    """ジョブを強制終了する。"""
+    job = JOBS[job_id]
+    if job.running:
+        job.proc.kill()
+        job.proc.wait()
+    return _job_report(job)
+
+
+# ---------------------------------------------------------------- decks
+CARD_RE = re.compile(r"^([A-Z][A-Z0-9]*)\*?[ ,\t]")
+
+
+@mcp.tool()
+def deck_summary(deck_path: str) -> dict:
+    """デッキの中身を要約する（SOL、ケースコントロール、カード種別ごとの枚数、INCLUDE）。
+    Inventor 固有カードがあっても落ちないよう文字列で数える。"""
+    deck = Path(deck_path)
+    text = deck.read_text(errors="replace").splitlines()
+    sol, case, counts, includes, params = None, [], {}, [], []
+    in_bulk = False
+    for raw in text:
+        line = raw.split("$", 1)[0].rstrip()
+        if not line.strip():
+            continue
+        u = line.upper()
+        if u.startswith("INCLUDE"):
+            includes.append(line.split(None, 1)[-1].strip("'\" "))
+            continue
+        if not in_bulk:
+            if u.strip().startswith("SOL "):
+                sol = u.split()[1]
+            if u.strip().startswith("BEGIN BULK"):
+                in_bulk = True
+            elif not u.strip().startswith(("SOL ", "CEND", "ID ", "TIME")):
+                case.append(line.strip())
+            continue
+        if line[0] in " +*,":
+            continue                                   # 継続行
+        m = CARD_RE.match(u + " ")
+        if m:
+            c = m.group(1)
+            counts[c] = counts.get(c, 0) + 1
+            if c == "PARAM":
+                params.append(line.strip())
+    return {"sol": sol, "case_control": case[:80], "card_counts": dict(sorted(counts.items())),
+            "params": params[:50], "includes": includes}
+
+
+@mcp.tool()
+def find_decks(folder: str, limit: int = 30) -> list[dict]:
+    """フォルダ以下の .nas デッキを新しい順に探す（Inventor Nastran の解析フォルダ探し用）。"""
+    root = Path(folder)
+    found = [p for p in root.rglob("*") if p.suffix.lower() in {".nas", ".bdf", ".dat"} and p.is_file()]
+    found.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return [{"path": str(p), "modified": time.strftime("%Y-%m-%d %H:%M", time.localtime(p.stat().st_mtime)),
+             "has_op2": p.with_suffix(".OP2").exists() or p.with_suffix(".op2").exists()}
+            for p in found[:limit]]
+
+
+# ---------------------------------------------------------------- results
+def _read_op2(path: str):
+    from pyNastran.op2.op2 import OP2
+    p = Path(path)
+    if p.suffix.lower() != ".op2":
+        p = p.with_suffix(".OP2")
+    model = OP2(debug=None, mode="autodesk")   # Autodesk OP2 は終端の書式が MSC/NX と違う
+    model.stop_on_unclosed_file = False
+    model.read_op2(str(p), build_dataframe=False)
+    return model
+
+
+def _results(op2) -> dict[str, dict]:
+    """{table_name: {subcase_key: obj}}"""
+    out = {}
+    for name in op2.get_table_types():
+        try:
+            d = op2.get_result(name)
+        except Exception:
+            continue
+        if isinstance(d, dict) and d:
+            out[name] = d
+    return out
+
+
+def _headers(obj) -> list[str]:
+    h = obj.get_headers() if hasattr(obj, "get_headers") else getattr(obj, "headers", [])
+    return list(h)
+
+
+def _vm_column(obj) -> int | None:
+    heads = [h.lower() for h in _headers(obj)]
+    for key in ("von_mises", "max_shear"):
+        if key in heads:
+            return heads.index(key)
+    return None
+
+
+@mcp.tool()
+async def results_summary(op2_path: str, top_n: int = 3) -> dict:
+    """OP2 の要約: 結果テーブル一覧、サブケースごとの最大変位(節点)、
+    要素種別ごとの最大 von Mises（要素）、固有振動数、SPC 反力合計。"""
+    op2 = await asyncio.to_thread(_read_op2, op2_path)
+    res = _results(op2)
+    summary: dict[str, Any] = {"tables": {k: [str(s) for s in v] for k, v in res.items()}}
+
+    disp = {}
+    for sc, obj in res.get("displacements", {}).items():
+        data = obj.data  # (ntimes, nnodes, 6)
+        nids = obj.node_gridtype[:, 0]
+        mag = np.linalg.norm(data[:, :, :3], axis=2)
+        per = []
+        for it in range(data.shape[0]):
+            order = np.argsort(mag[it])[::-1][:top_n]
+            per.append({"mode_or_step": _time_label(obj, it),
+                        "max": [{"node": int(nids[i]), "mag": float(mag[it, i]),
+                                 "txyz": [float(x) for x in data[it, i, :3]]} for i in order]})
+        disp[str(sc)] = per[:20]
+    if disp:
+        summary["displacement"] = disp
+
+    eig = {}
+    for sc, obj in res.get("eigenvalues", {}).items():
+        freqs = np.asarray(getattr(obj, "cycles", []), dtype=float)
+        eig[str(sc)] = [round(float(f), 4) for f in freqs[:50]]
+    if not eig:   # Autodesk OP2 は LAMA が無い。eigns(=ω²) から換算
+        for sc, obj in res.get("eigenvectors", {}).items():
+            lam = np.asarray(getattr(obj, "eigns", []), dtype=float)
+            eig[str(sc)] = [round(float(np.sqrt(max(l, 0.0)) / (2 * np.pi)), 4) for l in lam[:50]]
+    if eig:
+        summary["frequencies_hz"] = eig
+
+    stress = {}
+    for name, d in res.items():
+        if "stress" not in name or "strain" in name:
+            continue
+        for sc, obj in d.items():
+            col = _vm_column(obj)
+            if col is None or not hasattr(obj, "data"):
+                continue
+            vm = obj.data[-1, :, col]
+            eids = (obj.element_node[:, 0] if hasattr(obj, "element_node")
+                    else obj.element[:] if hasattr(obj, "element") else None)
+            i = int(np.nanargmax(vm))
+            stress.setdefault(str(sc), {})[name] = {
+                "max": float(vm[i]), "element": int(np.ravel(eids)[i]) if eids is not None else None,
+                "field": _headers(obj)[col]}
+    if stress:
+        summary["max_stress"] = stress
+
+    spc = {}
+    for sc, obj in res.get("spc_forces", {}).items():
+        spc[str(sc)] = [float(x) for x in obj.data[-1].sum(axis=0)]
+    if spc:
+        summary["spc_force_sum_FxFyFzMxMyMz"] = spc
+    return summary
+
+
+def _time_label(obj, it):
+    for attr in ("modes", "_times", "lsdvmns"):
+        v = getattr(obj, attr, None)
+        if v is not None and len(v) > it:
+            x = float(v[it])
+            if np.isnan(x):
+                return None                     # 静解析
+            return int(x) if x.is_integer() else x
+    return it
+
+
+@mcp.tool()
+async def query_results(op2_path: str, table: str, subcase: str | None = None,
+                  ids: list[int] | None = None, step: int = -1, max_rows: int = 50) -> dict:
+    """結果テーブルから任意の節点/要素の値を取り出す。
+    table は results_summary の tables のキー（例 displacements, stress.ctetra_stress）。
+    step は時刻/モード/周波数のインデックス（既定は最後）。"""
+    op2 = await asyncio.to_thread(_read_op2, op2_path)
+    d = op2.get_result(table)
+    key = next((k for k in d if str(k) == str(subcase)), None) if subcase else next(iter(d))
+    obj = d[key]
+    data = obj.data[step]
+    if hasattr(obj, "node_gridtype"):
+        rid = obj.node_gridtype[:, 0]
+    elif hasattr(obj, "element_node"):
+        rid = obj.element_node[:, 0]
+    else:
+        rid = np.ravel(obj.element)
+    mask = np.isin(rid, ids) if ids else np.ones(len(rid), bool)
+    rows = [[int(r)] + [float(x) for x in np.ravel(v)] for r, v in zip(rid[mask], data[mask])]
+    return {"subcase": str(key), "step": _time_label(obj, step if step >= 0 else obj.data.shape[0] + step),
+            "n_steps": int(obj.data.shape[0]), "headers": ["id"] + _headers(obj),
+            "rows": rows[:max_rows], "truncated": len(rows) > max_rows}
+
+
+if __name__ == "__main__":
+    mcp.run()
