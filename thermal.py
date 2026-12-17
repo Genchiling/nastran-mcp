@@ -24,6 +24,7 @@ import dynamics as dy
 SIGMA_SI = 5.670374419e-8
 TABS = 273.15
 CAVITY_GROUND = 1e-6   # キャビティ面から 0 K への形態係数（定常の収束用）
+VIEW3D_RECURSION = 16
 IDS = {"tempbc": 9101, "load": 9102, "nlparm": 9103, "tstep": 9104, "tinit": 9105,
        "dload": 9106, "pconv": 9200, "radm": 9300, "hmat": 9400}
 
@@ -332,7 +333,8 @@ def write_heat(src, dst, conductivity: float, bcs: list[dict], specific_heat: fl
                 reg.update({"emissivity": b["emissivity"], "ambient_c": b.get("ambient_c"), "profile_c": b.get("profile_c"),
                             "view_factor": b.get("view_factor", 1.0)})
             elif kind == "cavity_radiation":
-                reg.update({"cavity": icav, "emissivity": b["emissivity"], "absorptivity": b.get("absorptivity")})
+                reg.update({"cavity": icav, "emissivity": b["emissivity"], "absorptivity": b.get("absorptivity"),
+                            "_cav_area": [faces_all[i]["a"] / u["length_mm"] ** 2 for i in sel]})  # デッキ単位
             else:
                 raise ValueError(f"未対応の境界条件: {kind}")
         regions.append(reg)
@@ -340,6 +342,8 @@ def write_heat(src, dst, conductivity: float, bcs: list[dict], specific_heat: fl
     # キャビティ（VIEW で面をまとめ、RADCAV・RADSET で有効にする）。開口から抜ける分は 0 K へ
     for icav, shadow in cavities.items():
         extra.append(dy._card(["RADCAV", icav, None, "YES" if shadow else "NO"]))
+        # 形態係数の適応積分の再帰上限（既定 8）。近い面（隅で接する三角形など）は 8 では収束せず G3040 になる
+        extra.append(dy._card(["VIEW3D", icav, VIEW3D_RECURSION, VIEW3D_RECURSION]))
     if cavities:
         extra.append(dy._card(["RADSET", *sorted(cavities)]))
         if transient is None:

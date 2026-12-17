@@ -201,7 +201,7 @@ Inventor Nastran 2026 のソルバ（`Nastran.exe`）を MCP から動かすサ�
   - `heat_load`：面全体への熱量 W（面積で割って熱流束にする）
   - `convection`：対流（CONV・PCONV、熱伝達率は MAT4 の H）
   - `radiation`：周囲への放射（RADBC・RADM、PARAM SIGMA・TABS）
-  - `cavity_radiation`：面どうしの放射（VIEW・RADCAV・RADSET、下記）
+  - `cavity_radiation`：面どうしの放射（VIEW・VIEW3D・RADCAV・RADSET、下記）
   - `heat_generation`：全体の発熱 W または W/m³（QVOL）
 - 面の選び方
   - 面は「面上の点（mm）」で指定する
@@ -225,6 +225,8 @@ Inventor Nastran 2026 のソルバ（`Nastran.exe`）を MCP から動かすサ�
     - 面ごとの形態係数の和（最小・平均・最大）
     - 閉じたキャビティなら 1、1 未満は開口から抜ける分
     - 1.01 を超えると警告を返す（遮蔽のすり抜け）
+    - .OUT の「面積×和」の列を、ツールが求めた面積で割って出す
+      - 三角形の面では、ソルバの「和」の列が誤る（閉じたキャビティでも 0.5 などになる）
   - 熱収支に、開口から抜ける放射は入らない
   - 注意（ソルバの制限）
     - 第三の物体による遮蔽が不完全
@@ -267,6 +269,11 @@ Inventor Nastran 2026 のソルバ（`Nastran.exe`）を MCP から動かすサ�
   - キャビティの周囲の要素（RADCAV の ELEAMB、CHBDYP POINT）は使えない
     - キャビティ内の物体が周囲温度に張りつく
   - RADLST・RADMTX（形態係数の直接入力）はこのソルバに無い
+  - 形態係数の計算が G3040（STATUS 7）で止まることがある
+    - 向きの違う三角形の面どうしが、要素の大きさより近いとき
+      - 例: Inventor の四面体メッシュの入り隅
+    - VIEW3D で適応積分の再帰の上限を 8（既定）から 16 に上げて通している
+    - VIEW3D の欄は MSC と違う（ICAVITY、MAXRU、MAXRO、MINRO、ITOL、ZTOL、VFDOUT）
 
 ## セットアップ
 
@@ -371,6 +378,10 @@ claude mcp add --scope user inventor-nastran -- C:\Github\nastran_mcp\.venv\Scri
     - 箱の壁の `view_factor_sum` が最大 1.29
       - 立方体の向こう側の壁どうしが、立方体をすり抜けて見えている（表裏がそろったメッシュ）
       - 壁はほぼ一様温度なので、結果への影響は小さい
+    - 同じ箱を Inventor で作って解いた場合（メッシュ 10 mm、2 次四面体）
+      - 立方体の中心 144.16 ℃
+      - 立方体の面の `view_factor_sum` 0.997〜0.999
+      - VIEW3D を入れる前は G3040 で止まっていた
   - plates.nas（遮蔽板）
     - 遮蔽板 C の下面だけ入れた場合
       - C 126.4 ℃（形態係数 0.857 からの理論 126.0 ℃）

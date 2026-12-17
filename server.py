@@ -937,7 +937,8 @@ def _heat_results(dst: Path, info: dict, response_points_mm, steady: bool) -> di
 
 
 def _cavity_check(dst: Path, regions: list[dict]) -> str | None:
-    """キャビティ面ごとの形態係数の和（.OUT の SUM-J）を regions に入れる。1 を超える面があれば警告を返す。"""
+    """キャビティ面ごとの形態係数の和（.OUT の SUM-J）を regions に入れる。1 を超える面があれば警告を返す。
+    和は「面積×和」の列を自前の面積で割って出す（三角形の面ではソルバの「和」の列が面積を取り違えている）。"""
     regs = [r for r in regions if r["type"] == "cavity_radiation" and "chbdy" in r]
     path = dst.with_suffix(".OUT")
     if not regs or not path.exists():
@@ -948,7 +949,7 @@ def _cavity_check(dst: Path, regions: list[dict]) -> str | None:
             if "SUM-J" in line:
                 p = line.split()     # 要素 ID、SUM-J、面積×和、和、（SHADES などの印）
                 try:
-                    sums[int(p[0])] = float(p[3])
+                    sums[int(p[0])] = float(p[2])
                 except (ValueError, IndexError):
                     pass
     worst = (0.0, None)
@@ -956,7 +957,8 @@ def _cavity_check(dst: Path, regions: list[dict]) -> str | None:
         if not any(r is q for q in regs):
             continue
         a, b = r["chbdy"]
-        v = [sums[e] for e in range(a, b + 1) if e in sums]
+        area = r.pop("_cav_area", None) or []
+        v = [sums[e] / ar for e, ar in zip(range(a, b + 1), area) if e in sums and ar > 0]
         if v:
             r["view_factor_sum"] = {"min": round(min(v), 4), "mean": round(float(np.mean(v)), 4),
                                     "max": round(max(v), 4)}
